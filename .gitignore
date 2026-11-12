@@ -63,3 +63,7 @@ certificates
 # Local storage uploads
 storage/*
 !storage/**/.gitkeep
+
+# Maintenance flag data
+.maintenance-data/
+*.flag

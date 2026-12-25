@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { unzipSync } from 'fflate';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { PDFDocument } from 'pdf-lib';
@@ -15,6 +16,11 @@ import {
   computeBookletImpositionSheets,
   imposePdfAsBooklet,
 } from '../lib/recovery/booklet-imposition';
+import {
+  generateTwoSheetVerificationFixture,
+  MANUAL_DUPLEX_FILENAMES,
+  splitBookletForManualDuplex,
+} from '../lib/recovery/manual-duplex-packager';
 import {
   generatePortfolioRecoveryPdfDoc,
   type BatchRecoveryCustomerInput,
@@ -269,6 +275,10 @@ async function runTests() {
     buildPortfolioRecoveryFilename(1, fixedDate, 'booklet'),
     'Portfolio Recovery Report - 25-12-2026 - 04.15 PM - 1 Customer - Booklet.pdf'
   );
+  assert.equal(
+    buildPortfolioRecoveryFilename(4, fixedDate, 'manual-duplex'),
+    'Portfolio Recovery Report - 25-12-2026 - 04.15 PM - 4 Customers - Manual Duplex.zip'
+  );
 
   // 6. Generic Booklet Imposition Algorithm (1, 2, 3, 4, 5, 6, 8, 9, 12, 25 pages)
   for (const n of [1, 2, 3, 4, 5, 6, 8, 9, 12, 25]) {
@@ -430,7 +440,73 @@ async function runTests() {
   assert.equal(dummyImposed.paddedPages, 8);
   assert.equal(dummyImposed.physicalSheets, 2);
 
-  // 10. Standalone vs Embedded isolation
+  // 10. Manual Duplex PDF splitting (2, 4, 6, 8, 20, 100 physical pages) & ZIP packaging
+  for (const physCount of [2, 4, 6, 8, 20, 100]) {
+    const srcPdf = await PDFDocument.create();
+    for (let i = 0; i < physCount; i++) {
+      srcPdf.addPage([841.89, 595.28]);
+    }
+    const split = await splitBookletForManualDuplex(await srcPdf.save());
+    assert.equal(split.frontPageIndices.length, physCount / 2);
+    assert.equal(split.backPageIndices.length, physCount / 2);
+    assert.equal(split.frontPageIndices[0], 1);
+    assert.equal(split.frontPageIndices[split.frontPageIndices.length - 1], physCount - 1);
+    assert.equal(split.backPageIndices[0], 2);
+    assert.equal(split.backPageIndices[split.backPageIndices.length - 1], physCount);
+
+    const frontDoc = await PDFDocument.load(split.frontBytes);
+    const backDoc = await PDFDocument.load(split.backBytes);
+    assert.equal(frontDoc.getPageCount(), physCount / 2);
+    assert.equal(backDoc.getPageCount(), physCount / 2);
+    assert(Math.abs(frontDoc.getPage(0).getSize().width - 841.89) < 1);
+    assert.equal(frontDoc.getPage(0).getRotation().angle, 0);
+    assert.equal(backDoc.getPage(0).getRotation().angle, 0);
+  }
+
+  const manualDuplexReport = await generatePortfolioRecoveryPdfDoc(batchInputs, {
+    refreshedBy: 'Tester',
+    format: 'manual-duplex',
+    transactionLimit: 15,
+    exposureCustomerLimit: 5,
+    now: fixedDate,
+    statementFetcher: async (id) => stmtMap[id] ?? null,
+  });
+
+  assert.equal(manualDuplexReport.format, 'manual-duplex');
+  assert.equal(
+    manualDuplexReport.filename,
+    'Portfolio Recovery Report - 25-12-2026 - 04.15 PM - 4 Customers - Manual Duplex.zip'
+  );
+  assert(manualDuplexReport.manualDuplexMeta, 'Manual duplex metadata is populated');
+  assert.deepEqual(manualDuplexReport.manualDuplexMeta!.frontPageIndices, [1, 3]);
+  assert.deepEqual(manualDuplexReport.manualDuplexMeta!.backPageIndices, [2, 4]);
+  assert.deepEqual(manualDuplexReport.kpis, bookletReport.kpis, 'Manual Duplex KPIs match Booklet KPIs');
+
+  const unzipped = unzipSync(manualDuplexReport.pdfBytes);
+  const zipKeys = Object.keys(unzipped).sort();
+  assert.deepEqual(
+    zipKeys,
+    [
+      MANUAL_DUPLEX_FILENAMES.front,
+      MANUAL_DUPLEX_FILENAMES.back,
+      MANUAL_DUPLEX_FILENAMES.instructions,
+    ].sort(),
+    'ZIP contains exactly the 3 expected PDF files'
+  );
+
+  const zipFrontDoc = await PDFDocument.load(unzipped[MANUAL_DUPLEX_FILENAMES.front]);
+  const zipBackDoc = await PDFDocument.load(unzipped[MANUAL_DUPLEX_FILENAMES.back]);
+  const zipInstrDoc = await PDFDocument.load(unzipped[MANUAL_DUPLEX_FILENAMES.instructions]);
+  assert.equal(zipFrontDoc.getPageCount(), 2);
+  assert.equal(zipBackDoc.getPageCount(), 2);
+  assert.equal(zipInstrDoc.getPageCount(), 1);
+
+  const fixture = await generateTwoSheetVerificationFixture();
+  assert.equal((await PDFDocument.load(fixture.combinedBytes)).getPageCount(), 4);
+  assert.equal((await PDFDocument.load(fixture.frontBytes)).getPageCount(), 2);
+  assert.equal((await PDFDocument.load(fixture.backBytes)).getPageCount(), 2);
+
+  // 11. Standalone vs Embedded isolation
   const standaloneDoc = new jsPDF('p', 'mm', 'a4');
   await renderStatementToPdf(standaloneDoc, autoTable, balajiStmt, {
     renderContext: 'standalone',

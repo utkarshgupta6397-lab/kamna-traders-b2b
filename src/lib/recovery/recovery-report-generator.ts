@@ -24,6 +24,11 @@ import {
   type RecoveryReportFormat,
 } from './portfolio-recovery-metrics';
 import { imposePdfAsBooklet } from './booklet-imposition';
+import {
+  generatePrintingInstructionsPdf,
+  packageManualDuplexZip,
+  splitBookletForManualDuplex,
+} from './manual-duplex-packager';
 
 export interface BatchRecoveryCustomerInput {
   customerId: string;
@@ -47,7 +52,15 @@ export interface BatchRecoveryCustomerInput {
 }
 
 export interface BatchPdfProgress {
-  stage?: 'fetching' | 'rendering' | 'finalizing';
+  stage?:
+    | 'fetching'
+    | 'rendering'
+    | 'finalizing'
+    | 'booklet-imposition'
+    | 'preparing-front'
+    | 'preparing-back'
+    | 'generating-instructions'
+    | 'packaging';
   current: number;
   total: number;
   customerName?: string;
@@ -83,6 +96,18 @@ export interface GeneratedPortfolioReportResult {
     logicalPages: number;
     paddedPages: number;
     physicalSheets: number;
+  };
+  manualDuplexMeta?: {
+    logicalPages: number;
+    paddedPages: number;
+    physicalSheets: number;
+    frontPages: number;
+    backPages: number;
+    frontPageIndices: number[];
+    backPageIndices: number[];
+    frontBytes: Uint8Array;
+    backBytes: Uint8Array;
+    instructionsBytes: Uint8Array;
   };
 }
 
@@ -715,7 +740,7 @@ export async function generatePortfolioRecoveryPdfDoc(
   const format: RecoveryReportFormat = options?.format ?? 'singlet';
   const transactionLimit = Math.max(1, options?.transactionLimit ?? MAX_RECOVERY_REPORT_TRANSACTIONS);
   const exposureCustomerLimit = Math.max(1, options?.exposureCustomerLimit ?? 5);
-  const dims = getLayoutDims(format === 'booklet');
+  const dims = getLayoutDims(format === 'booklet' || format === 'manual-duplex');
 
   const kpis = computePortfolioRecoveryKpis(entries);
   const healthDist = buildPortfolioHealthDistribution(entries);
@@ -1057,11 +1082,85 @@ export async function generatePortfolioRecoveryPdfDoc(
   const filename = buildPortfolioRecoveryFilename(uniqueCustomers.length, now, format);
   const logicalBytes = new Uint8Array(doc.output('arraybuffer'));
 
-  if (format === 'booklet') {
+  if (format === 'booklet' || format === 'manual-duplex') {
+    options?.onProgress?.({
+      stage: 'booklet-imposition',
+      current: uniqueCustomers.length,
+      total: uniqueCustomers.length,
+      customerName: 'Generating booklet...',
+      failures: failedCustomers,
+    });
     const imposed = await imposePdfAsBooklet(logicalBytes);
+
+    if (format === 'booklet') {
+      return {
+        doc,
+        pdfBytes: imposed.pdfBytes,
+        filename,
+        format,
+        ownership,
+        pageRanges,
+        kpis,
+        diagnostics,
+        bookletMeta: {
+          logicalPages: imposed.logicalPages,
+          paddedPages: imposed.paddedPages,
+          physicalSheets: imposed.physicalSheets,
+        },
+      };
+    }
+
+    // Manual Duplex: split combined Booklet PDF into Front (odd asc) & Back (even asc),
+    // generate Printing Instructions PDF, and package all 3 into a single ZIP.
+    options?.onProgress?.({
+      stage: 'preparing-front',
+      current: uniqueCustomers.length,
+      total: uniqueCustomers.length,
+      customerName: 'Preparing front sides...',
+      failures: failedCustomers,
+    });
+    const split = await splitBookletForManualDuplex(imposed.pdfBytes);
+
+    options?.onProgress?.({
+      stage: 'preparing-back',
+      current: uniqueCustomers.length,
+      total: uniqueCustomers.length,
+      customerName: 'Preparing back sides...',
+      failures: failedCustomers,
+    });
+
+    options?.onProgress?.({
+      stage: 'generating-instructions',
+      current: uniqueCustomers.length,
+      total: uniqueCustomers.length,
+      customerName: 'Generating printing instructions...',
+      failures: failedCustomers,
+    });
+    const instructionsBytes = generatePrintingInstructionsPdf({
+      generatedAtIst: dateTimeStr,
+      customerCount: uniqueCustomers.length,
+      logicalPages: imposed.logicalPages,
+      physicalSheets: imposed.physicalSheets,
+      frontPages: split.frontPageIndices.length,
+      backPages: split.backPageIndices.length,
+    });
+
+    options?.onProgress?.({
+      stage: 'packaging',
+      current: uniqueCustomers.length,
+      total: uniqueCustomers.length,
+      customerName: 'Packaging files...',
+      failures: failedCustomers,
+    });
+    const zipBytes = packageManualDuplexZip({
+      frontBytes: split.frontBytes,
+      backBytes: split.backBytes,
+      instructionsBytes,
+    });
+
     return {
       doc,
-      pdfBytes: imposed.pdfBytes,
+      pdfBytes: zipBytes,
       filename,
       format,
       ownership,
@@ -1072,6 +1171,18 @@ export async function generatePortfolioRecoveryPdfDoc(
         logicalPages: imposed.logicalPages,
         paddedPages: imposed.paddedPages,
         physicalSheets: imposed.physicalSheets,
+      },
+      manualDuplexMeta: {
+        logicalPages: imposed.logicalPages,
+        paddedPages: imposed.paddedPages,
+        physicalSheets: imposed.physicalSheets,
+        frontPages: split.frontPageIndices.length,
+        backPages: split.backPageIndices.length,
+        frontPageIndices: split.frontPageIndices,
+        backPageIndices: split.backPageIndices,
+        frontBytes: split.frontBytes,
+        backBytes: split.backBytes,
+        instructionsBytes,
       },
     };
   }
@@ -1090,7 +1201,8 @@ export async function generatePortfolioRecoveryPdfDoc(
 
 function triggerPdfDownload(pdfBytes: Uint8Array, filename: string) {
   if (typeof window === 'undefined' || typeof document === 'undefined') return;
-  const blob = new Blob([pdfBytes as unknown as BlobPart], { type: 'application/pdf' });
+  const mimeType = filename.endsWith('.zip') ? 'application/zip' : 'application/pdf';
+  const blob = new Blob([pdfBytes as unknown as BlobPart], { type: mimeType });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;

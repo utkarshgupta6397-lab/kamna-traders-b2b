@@ -819,7 +819,17 @@ export default function RecoveryQueueWorkspace() {
           <div className="flex justify-between items-center text-xs font-semibold text-blue-900">
             <span>
               {downloadingReport
-                ? 'Generating Portfolio Recovery Report PDF...'
+                ? downloadProgress.stage === 'booklet-imposition'
+                  ? 'Generating booklet...'
+                  : downloadProgress.stage === 'preparing-front'
+                    ? 'Preparing front sides...'
+                    : downloadProgress.stage === 'preparing-back'
+                      ? 'Preparing back sides...'
+                      : downloadProgress.stage === 'generating-instructions'
+                        ? 'Generating printing instructions...'
+                        : downloadProgress.stage === 'packaging'
+                          ? 'Packaging files...'
+                          : 'Preparing Recovery Report...'
                 : 'Report Download Ready'}
             </span>
             <span className="text-blue-700 font-bold">
@@ -1767,6 +1777,21 @@ export default function RecoveryQueueWorkspace() {
             .join(' · ') || 'All active recovery accounts'
         }
         isGenerating={downloadingReport}
+        progressLabel={
+          downloadProgress?.stage === 'booklet-imposition'
+            ? 'Generating booklet...'
+            : downloadProgress?.stage === 'preparing-front'
+              ? 'Preparing front sides...'
+              : downloadProgress?.stage === 'preparing-back'
+                ? 'Preparing back sides...'
+                : downloadProgress?.stage === 'generating-instructions'
+                  ? 'Generating printing instructions...'
+                  : downloadProgress?.stage === 'packaging'
+                    ? 'Packaging files...'
+                    : downloadProgress
+                      ? 'Preparing Recovery Report...'
+                      : undefined
+        }
         onCancel={() => setShowDownloadModal(false)}
         onConfirm={() => handleDownloadReport(selectedReportFormat)}
       />

@@ -4,7 +4,7 @@
  */
 
 export type PortfolioAccountStatus = 'Receivable' | 'Advance' | 'Settled';
-export type RecoveryReportFormat = 'singlet' | 'booklet';
+export type RecoveryReportFormat = 'singlet' | 'booklet' | 'manual-duplex';
 
 export const MAX_RECOVERY_REPORT_TRANSACTIONS = 15;
 
@@ -226,7 +226,10 @@ export function buildPortfolioExposureBars(
 }
 
 /**
- * Formats: "Portfolio Recovery Report - DD-MM-YYYY - hh.mm AM/PM - N Customer(s) - Singlet|Booklet.pdf"
+ * Formats:
+ * - "Portfolio Recovery Report - DD-MM-YYYY - hh.mm AM/PM - N Customer(s) - Singlet.pdf"
+ * - "Portfolio Recovery Report - DD-MM-YYYY - hh.mm AM/PM - N Customer(s) - Booklet.pdf"
+ * - "Portfolio Recovery Report - DD-MM-YYYY - hh.mm AM/PM - N Customer(s) - Manual Duplex.zip"
  * using Asia/Kolkata (IST) with no colons or unsafe filesystem characters.
  */
 export function buildPortfolioRecoveryFilename(
@@ -254,6 +257,9 @@ export function buildPortfolioRecoveryFilename(
 
   const count = Math.max(0, Number(customerCount || 0));
   const unit = count === 1 ? 'Customer' : 'Customers';
+  if (format === 'manual-duplex') {
+    return `Portfolio Recovery Report - ${day}-${month}-${year} - ${hour}.${minute} ${dayPeriod} - ${count} ${unit} - Manual Duplex.zip`;
+  }
   const formatLabel = format === 'booklet' ? 'Booklet' : 'Singlet';
   return `Portfolio Recovery Report - ${day}-${month}-${year} - ${hour}.${minute} ${dayPeriod} - ${count} ${unit} - ${formatLabel}.pdf`;
 }

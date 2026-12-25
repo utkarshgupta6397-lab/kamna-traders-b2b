@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getSession } from '@/lib/auth';
-import { getCustomerStatement } from '@/lib/zoho/customer-statement';
+import { getCustomerStatement, DEFAULT_STATEMENT_START_DATE } from '@/lib/zoho/customer-statement';
 import { hasMobileFeatureAccess } from '@/lib/mobile-auth';
 
 export const dynamic = 'force-dynamic';
@@ -123,7 +123,7 @@ export async function GET(request: Request) {
   console.log(`customerId=${customerId.trim()}`);
 
   try {
-    const minDate = searchParams.get('startDate') || searchParams.get('minDate') || '2026-03-01';
+    const minDate = searchParams.get('startDate') || searchParams.get('minDate') || DEFAULT_STATEMENT_START_DATE;
     const maxDate = searchParams.get('endDate') || searchParams.get('maxDate') || undefined;
     const balanceOnly = searchParams.get('balanceOnly') === 'true';
     const result = await getCustomerStatement(customerId.trim(), minDate, maxDate, {

@@ -1082,9 +1082,11 @@ export function isNettingTransaction(tx: {
  * For standard customers, Zoho Books native Contact Statement is the authoritative SOURCE OF TRUTH.
  * For hybrid accounts (customer + vendor), the clearly isolated hybrid ledger engine is executed.
  */
+export const DEFAULT_STATEMENT_START_DATE = '2026-03-01';
+
 export async function getCustomerStatement(
   contactId: string,
-  minDate: string = '2026-03-01',
+  minDate: string = DEFAULT_STATEMENT_START_DATE,
   maxDate?: string,
   options?: StatementFetchOptions
 ): Promise<{

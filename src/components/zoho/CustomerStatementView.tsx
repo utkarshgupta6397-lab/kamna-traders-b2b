@@ -20,7 +20,11 @@ import {
   getOpeningBalancePresentation, cleanDescription,
   renderStatementToPdf 
 } from '@/lib/zoho/pdf-statement-renderer';
-import { isNettingTransaction } from '@/lib/zoho/customer-statement';
+import {
+  calculateMonthlyNetMovement,
+  getMonthlyNetMovementPresentation,
+} from '@/lib/zoho/monthly-summary';
+import { buildCustomerStatementFilename } from '@/lib/zoho/statement-filename';
 // ─── Types ───────────────────────────────────────────────────────────────────
 
 // Re-using types from pdf-statement-renderer.ts
@@ -199,19 +203,9 @@ export function getDateFilterRange(type: DateFilterType, refDate = new Date()): 
 
 // ─── Page ────────────────────────────────────────────────────────────────────
 
-export interface CustomerStatementViewProps {
-  initialCustomerId?: string;
-  isModal?: boolean;
-  onClose?: () => void;
-}
-
-export default function CustomerStatementView({
-  initialCustomerId: propCustomerId,
-  isModal = false,
-  onClose,
-}: CustomerStatementViewProps = {}) {
+export default function CustomerStatementView() {
   const searchParams = useSearchParams();
-  const initialCustomerId = propCustomerId || searchParams?.get('customerId') || '';
+  const initialCustomerId = searchParams?.get('customerId') || '';
   const isLocked = !!initialCustomerId;
 
   const [customerId, setCustomerId] = useState(initialCustomerId);
@@ -293,122 +287,18 @@ export default function CustomerStatementView({
   const [ledgerSearch, setLedgerSearch] = useState('');
   const [userName, setUserName] = useState('Staff');
 
-  // ── Firm Colors Palette ─────────────────────────────────────────────────────
-  const firmColors = useMemo(() => {
-    if (statementMode !== 'group' || !groupStatement?.statements) return {};
-    const palette = [
-      { bg: 'bg-blue-50', text: 'text-blue-700', border: 'border-blue-200', bar: 'bg-blue-600', hex: [37, 99, 235] as [number, number, number], bgHex: [239, 246, 255] as [number, number, number] },
-      { bg: 'bg-emerald-50', text: 'text-emerald-700', border: 'border-emerald-200', bar: 'bg-emerald-600', hex: [5, 150, 105] as [number, number, number], bgHex: [236, 253, 245] as [number, number, number] },
-      { bg: 'bg-orange-50', text: 'text-orange-700', border: 'border-orange-200', bar: 'bg-orange-600', hex: [234, 88, 12] as [number, number, number], bgHex: [255, 237, 213] as [number, number, number] },
-      { bg: 'bg-purple-50', text: 'text-purple-700', border: 'border-purple-200', bar: 'bg-purple-600', hex: [147, 51, 234] as [number, number, number], bgHex: [250, 245, 255] as [number, number, number] },
-      { bg: 'bg-teal-50', text: 'text-teal-700', border: 'border-teal-200', bar: 'bg-teal-600', hex: [13, 148, 136] as [number, number, number], bgHex: [240, 253, 250] as [number, number, number] },
-    ];
-    const map: Record<string, typeof palette[0]> = {};
-    groupStatement.statements.forEach((stmt, idx) => {
-      map[stmt.customer.contactId] = palette[idx % palette.length];
-    });
-    return map;
-  }, [statementMode, groupStatement]);
-
-  // ── Consolidated Statement Derivation ──────────────────────────────────────
-  const s = useMemo(() => {
-    if (statementMode === 'single') return statement?.data;
-    if (statementMode === 'group' && groupStatement?.success && groupStatement.statements.length > 0) {
-      const visible = groupStatement.statements.filter(stmt => visibleFirmIds.includes(stmt.customer.contactId));
-      if (visible.length === 0) return undefined;
-
-      const combinedClosing = visible.reduce((acc, stmt) => acc + stmt.closingBalance, 0);
-      const combinedOpeningRaw = visible.reduce((acc, stmt) => acc + stmt.openingBalance, 0);
-
-      const mergedTransactionsRaw = visible.flatMap(stmt =>
-        stmt.transactions.filter((t: any) => !isNettingTransaction(t)).map(t => ({
-          ...t,
-          firmName: stmt.customer.companyName || stmt.customer.contactName,
-          firmId: stmt.customer.contactId
-        }))
-      );
-
-      // Extract timestamp or compute it, then sort newest first with deterministic tie-breaking
-      mergedTransactionsRaw.forEach((t: any) => {
-        if (!t.timestamp) {
-          t.timestamp = new Date(t.datetime || t.date || 0).getTime();
-        }
-      });
-      mergedTransactionsRaw.sort((a: any, b: any) => {
-        if (b.timestamp !== a.timestamp) return b.timestamp - a.timestamp;
-        const firmComp = (b.firmName || '').localeCompare(a.firmName || '');
-        if (firmComp !== 0) return firmComp;
-        const refComp = (b.referenceNumber || b.id || '').localeCompare(a.referenceNumber || a.id || '');
-        if (refComp !== 0) return refComp;
-        return (b.id || '').localeCompare(a.id || '');
-      });
-
-      let runningBalance = combinedClosing;
-      const transactions = [];
-      for (const t of mergedTransactionsRaw) {
-        transactions.push({
-          ...t,
-          balanceAfter: runningBalance
-        });
-        runningBalance -= t.netEffect;
-      }
-      const calculatedOpening = runningBalance;
-      transactions.reverse();
-
-      // Accounting Validation (Tolerance Check)
-      let integrityError = null;
-      if (Math.abs(calculatedOpening - combinedOpeningRaw) > 0.01) {
-        integrityError = `Accounting Integrity Error: Calculated opening (₹${calculatedOpening}) differs from sum of openings (₹${combinedOpeningRaw}). Tolerance exceeded.`;
-        console.error(integrityError);
-      }
-
-      const combinedReceivable = visible.reduce((acc, stmt) => acc + (stmt.outstandingReceivable || 0), 0);
-      const combinedPayable = visible.reduce((acc, stmt) => acc + (stmt.outstandingPayable || 0), 0);
-
-      const mergedStatement = {
-        isGroup: true,
-        groupFirms: visible,
-        integrityError,
-        firmNames: visible.map(stmt => stmt.customer.companyName || stmt.customer.contactName),
-        customer: {
-          contactId: 'GROUP',
-          contactName: `${visible.length} Firms Selected`,
-          companyName: 'Group Portfolio',
-        },
-        openingBalance: calculatedOpening,
-        closingBalance: combinedClosing,
-        outstandingReceivable: combinedReceivable,
-        outstandingPayable: combinedPayable,
-        isHybrid: visible.some(stmt => stmt.isHybrid),
-        transactions: transactions,
-        transactionCount: transactions.length,
-        unpaidInvoices: visible.flatMap(stmt =>
-          stmt.unpaidInvoices?.map(inv => ({ ...inv, firmName: stmt.customer.companyName || stmt.customer.contactName, firmId: stmt.customer.contactId })) || []
-        ),
-        telemetry: {
-          totalApiCalls: visible.reduce((acc, stmt) => acc + (stmt.telemetry?.totalApiCalls || 0), 0)
-        }
-      } as any;
-      
-      console.debug('[Group Statement Render]', {
-        visibleCount: visible.length,
-        transactionCount: mergedStatement.transactionCount,
-        closingBalance: mergedStatement.closingBalance,
-        calculatedOpening
-      });
-      return mergedStatement;
-    }
-    return undefined;
-  }, [statementMode, statement?.data, groupStatement, visibleFirmIds]);
-
   // Memoize visible statement transactions and calculations for export synchronization
   const visibleStatementData = useMemo(() => {
-    if (!s || !s.transactions) return null;
+    const s = (statementMode === 'group' ? groupStatement : statement?.data) as any;
+    if (!s) return null;
+
+    // For Group Statements: We don't filter/clip in-memory ledger list in the same way, but let's handle single statements.
+    if (statementMode === 'group') return s;
 
     const isValidClip = clipFromIndex !== null && clipFromIndex >= 0 && clipFromIndex < s.transactions.length && !!s.transactions[clipFromIndex];
     const clipIdx = isValidClip ? clipFromIndex : -1;
     const isClipped = clipIdx !== -1;
-    const activeTxs = (isClipped ? s.transactions.slice(clipIdx) : s.transactions).filter((t: any) => !isNettingTransaction(t));
+    const activeTxs = isClipped ? s.transactions.slice(clipIdx) : s.transactions;
 
     // 1. Date Range Filter
     const { start: dateStart, end: dateEnd } = getDateFilterRange(dateFilter);
@@ -487,7 +377,7 @@ export default function CustomerStatementView({
       transactionCount: filteredTransactions.length,
       unpaidInvoices: activeUnpaidInvoices
     };
-  }, [s, clipFromIndex, isExpanded, ledgerSearch, dateFilter]);
+  }, [statementMode, groupStatement, statement, clipFromIndex, isExpanded, ledgerSearch, dateFilter]);
 
   // Expanded Transactions State
   const [expandedTx, setExpandedTx] = useState<Record<string, boolean>>({});
@@ -509,7 +399,7 @@ export default function CustomerStatementView({
         setTxErrors(prev => ({ ...prev, [txId]: '' }));
         try {
           const endpoint = txType === 'invoice' ? 'invoice' : 'bill';
-          const res = await fetch(`/api/admin/customer-statement/${endpoint}/${encodeURIComponent(txId)}`);
+          const res = await fetch(`/api/admin/customer-statement/${endpoint}/${txId}`);
           const data = await res.json();
           if (data.success && data.data && data.data.line_items) {
             setTxLineItems(prev => ({ ...prev, [txId]: data.data.line_items }));
@@ -624,11 +514,17 @@ export default function CustomerStatementView({
       const autoTable = (await import('jspdf-autotable')).default;
       const orientation = sToPrint.isGroup ? 'landscape' : 'portrait';
       const doc = new jsPDF({ orientation, unit: 'mm', format: 'a4' });
+      const { start: filterStartDate, end: filterEndDate } = getDateFilterRange(dateFilter);
       await renderStatementToPdf(doc, autoTable, sToPrint, {
         isExpanded,
         clipFromIndex,
         firmColors,
-        generatedBy: userName
+        generatedBy: userName,
+        startDate: filterStartDate,
+        endDate: filterEndDate,
+        fullTransactions: s?.transactions,
+        fullOpeningBalance: s?.openingBalance,
+        fullStatementStartDate: (s as any)?.statementStartDate,
       });
 
       const pdfBlob = doc.output('blob');
@@ -674,21 +570,31 @@ export default function CustomerStatementView({
       const jsPDF = (await import('jspdf')).default;
       const autoTable = (await import('jspdf-autotable')).default;
 
-      const orientation = sToPrint.isGroup ? 'landscape' : 'portrait';
-      const doc = new jsPDF({ orientation, unit: 'mm', format: 'a4' });
+      const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
 
+      const { start: filterStartDate, end: filterEndDate } = getDateFilterRange(dateFilter);
       await renderStatementToPdf(doc, autoTable, sToPrint, {
         isExpanded,
         clipFromIndex,
         firmColors,
-        generatedBy: userName
+        generatedBy: userName,
+        startDate: filterStartDate,
+        endDate: filterEndDate,
+        fullTransactions: s?.transactions,
+        fullOpeningBalance: s?.openingBalance,
+        fullStatementStartDate: (s as any)?.statementStartDate,
       });
 
-      let safeName = sToPrint.customer.contactName || 'CUSTOMER';
-      if (sToPrint.isGroup) safeName = 'GROUP';
-      safeName = safeName.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_|_$/g, '');
-      const dateStr = new Date().toISOString().slice(0, 10);
-      const fileName = `${safeName}_STATEMENT_${dateStr}.pdf`;
+      const fileName = buildCustomerStatementFilename({
+        customerName: sToPrint.customer?.contactName,
+        isGroup: Boolean(sToPrint.isGroup),
+        groupCount: Array.isArray(sToPrint.groupFirms) ? sToPrint.groupFirms.length : undefined,
+        startDate: filterStartDate,
+        endDate: filterEndDate,
+        statementStartDate: sToPrint.statementStartDate,
+        statementEndDate: sToPrint.statementEndDate,
+        transactions: sToPrint.transactions,
+      });
 
       const blobUrl = doc.output('bloburl');
 
@@ -880,13 +786,11 @@ export default function CustomerStatementView({
   };
 
   useEffect(() => {
-    const targetId = propCustomerId || initialCustomerId;
-    if (targetId) {
-      setCustomerId(targetId);
-      handleFetch(targetId);
+    if (initialCustomerId) {
+      handleFetch(initialCustomerId);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [propCustomerId, initialCustomerId]);
+  }, [initialCustomerId]);
 
   // ── Draft Status Fetcher ───────────────────────────────────────────────────
   useEffect(() => {
@@ -913,7 +817,7 @@ export default function CustomerStatementView({
           
           try {
             console.log(`[DRAFT CHECK] Fetching status for invoice ID: ${inv.id}`);
-            const res = await fetch(`/api/admin/customer-statement/invoice/${encodeURIComponent(inv.id)}`);
+            const res = await fetch(`/api/admin/dcr/invoices/${inv.id}`);
             if (res.ok) {
               const data = await res.json();
               const invoice = data.invoice || data.data;
@@ -1101,6 +1005,105 @@ export default function CustomerStatementView({
   };
 
   // ── Render & Orchestration ───────────────────────────────────────────────────
+  const firmColors = useMemo(() => {
+    if (statementMode !== 'group' || !groupStatement?.statements) return {};
+    const palette = [
+      { bg: 'bg-blue-50', text: 'text-blue-700', border: 'border-blue-200', bar: 'bg-blue-600', hex: [37, 99, 235] as [number, number, number], bgHex: [239, 246, 255] as [number, number, number] },
+      { bg: 'bg-emerald-50', text: 'text-emerald-700', border: 'border-emerald-200', bar: 'bg-emerald-600', hex: [5, 150, 105] as [number, number, number], bgHex: [236, 253, 245] as [number, number, number] },
+      { bg: 'bg-orange-50', text: 'text-orange-700', border: 'border-orange-200', bar: 'bg-orange-600', hex: [234, 88, 12] as [number, number, number], bgHex: [255, 237, 213] as [number, number, number] },
+      { bg: 'bg-purple-50', text: 'text-purple-700', border: 'border-purple-200', bar: 'bg-purple-600', hex: [147, 51, 234] as [number, number, number], bgHex: [250, 245, 255] as [number, number, number] },
+      { bg: 'bg-teal-50', text: 'text-teal-700', border: 'border-teal-200', bar: 'bg-teal-600', hex: [13, 148, 136] as [number, number, number], bgHex: [240, 253, 250] as [number, number, number] },
+    ];
+    const map: Record<string, typeof palette[0]> = {};
+    groupStatement.statements.forEach((stmt, idx) => {
+      map[stmt.customer.contactId] = palette[idx % palette.length];
+    });
+    return map;
+  }, [statementMode, groupStatement]);
+
+  const s = useMemo(() => {
+    if (statementMode === 'single') return statement?.data;
+    if (statementMode === 'group' && groupStatement?.success && groupStatement.statements.length > 0) {
+      const visible = groupStatement.statements.filter(stmt => visibleFirmIds.includes(stmt.customer.contactId));
+      if (visible.length === 0) return undefined;
+
+      const combinedClosing = visible.reduce((acc, stmt) => acc + stmt.closingBalance, 0);
+      const combinedOpeningRaw = visible.reduce((acc, stmt) => acc + stmt.openingBalance, 0);
+
+      const mergedTransactionsRaw = visible.flatMap(stmt =>
+        stmt.transactions.map(t => ({
+          ...t,
+          firmName: stmt.customer.companyName || stmt.customer.contactName,
+          firmId: stmt.customer.contactId
+        }))
+      );
+
+      // Extract timestamp or compute it, then sort newest first
+      mergedTransactionsRaw.forEach((t: any) => {
+        if (!t.timestamp) {
+          t.timestamp = new Date(t.datetime || t.date || 0).getTime();
+        }
+      });
+      mergedTransactionsRaw.sort((a: any, b: any) => b.timestamp - a.timestamp);
+
+      let runningBalance = combinedClosing;
+      const transactions = [];
+      for (const t of mergedTransactionsRaw) {
+        transactions.push({
+          ...t,
+          balanceAfter: runningBalance
+        });
+        runningBalance -= t.netEffect;
+      }
+      const calculatedOpening = runningBalance;
+      transactions.reverse();
+
+      // Accounting Validation (Phase 4)
+      let integrityError = null;
+      if (Math.abs(calculatedOpening - combinedOpeningRaw) > 0.01) {
+        integrityError = `Accounting Integrity Error: Calculated opening (₹${calculatedOpening}) differs from sum of openings (₹${combinedOpeningRaw}). Tolerance exceeded.`;
+        console.error(integrityError);
+      }
+
+      const combinedReceivable = visible.reduce((acc, stmt) => acc + (stmt.outstandingReceivable || 0), 0);
+      const combinedPayable = visible.reduce((acc, stmt) => acc + (stmt.outstandingPayable || 0), 0);
+
+      const mergedStatement = {
+        isGroup: true,
+        groupFirms: visible,
+        integrityError,
+        firmNames: visible.map(stmt => stmt.customer.companyName || stmt.customer.contactName),
+        customer: {
+          contactId: 'GROUP',
+          contactName: `${visible.length} Firms Selected`,
+          companyName: 'Group Portfolio',
+        },
+        openingBalance: calculatedOpening,
+        closingBalance: combinedClosing,
+        outstandingReceivable: combinedReceivable,
+        outstandingPayable: combinedPayable,
+        isHybrid: visible.some(stmt => stmt.isHybrid),
+        transactions: transactions,
+        transactionCount: transactions.length,
+        unpaidInvoices: visible.flatMap(stmt =>
+          stmt.unpaidInvoices?.map(inv => ({ ...inv, firmName: stmt.customer.companyName || stmt.customer.contactName, firmId: stmt.customer.contactId })) || []
+        ),
+        telemetry: {
+          totalApiCalls: visible.reduce((acc, stmt) => acc + (stmt.telemetry?.totalApiCalls || 0), 0)
+        }
+      } as any;
+      
+      console.debug('[Group Statement Render]', {
+        visibleCount: visible.length,
+        transactionCount: mergedStatement.transactionCount,
+        closingBalance: mergedStatement.closingBalance,
+        calculatedOpening
+      });
+      return mergedStatement;
+    }
+    return undefined;
+  }, [statementMode, statement?.data, groupStatement, visibleFirmIds]);
+
   return (
     <div className="flex flex-col w-full relative">
       <div className="space-y-4 w-full">
@@ -1156,17 +1159,6 @@ export default function CustomerStatementView({
                 </span>
               )}
             </button>
-
-            {isModal && onClose && (
-              <button
-                onClick={onClose}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold text-slate-700 bg-white hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 border border-slate-300 transition-colors shadow-sm cursor-pointer"
-                title="Close Statement"
-              >
-                <X size={15} />
-                <span>Close</span>
-              </button>
-            )}
           </div>
         </div>
 
@@ -1404,7 +1396,7 @@ export default function CustomerStatementView({
         const isValidClip = clipFromIndex !== null && clipFromIndex >= 0 && clipFromIndex < s.transactions.length && !!s.transactions[clipFromIndex];
         const clipIdx = isValidClip ? clipFromIndex : -1;
         const isClipped = clipIdx !== -1;
-        const activeTxs = (isClipped ? s.transactions.slice(clipIdx) : s.transactions).filter((t: any) => !isNettingTransaction(t));
+        const activeTxs = isClipped ? s.transactions.slice(clipIdx) : s.transactions;
 
         // 1. Date Range Filter
         const { start: dateStart, end: dateEnd } = getDateFilterRange(dateFilter);
@@ -1552,16 +1544,16 @@ export default function CustomerStatementView({
           group.monthEndBalance = tx.balanceAfter;
 
           // Debit transactions
-          if (tx.debit !== undefined && tx.debit > 0 && tx.netEffect > 0) {
+          if (tx.debit !== undefined && tx.debit > 0) {
             group.debitTotal += Number(tx.debit);
-          } else if (tx.netEffect > 0) {
-            group.debitTotal += Number(tx.amount || tx.debit || 0);
+          } else if (tx.type === 'invoice' || tx.type === 'vendor_payment' || tx.type === 'vendor_credit' || (tx.type === 'journal' && tx.netEffect > 0)) {
+            group.debitTotal += Number(tx.amount || 0);
           }
           // Credit transactions
-          if (tx.credit !== undefined && tx.credit > 0 && tx.netEffect < 0) {
+          if (tx.credit !== undefined && tx.credit > 0) {
             group.creditTotal += Number(tx.credit);
-          } else if (tx.netEffect < 0) {
-            group.creditTotal += Number(tx.amount || tx.credit || 0);
+          } else if (tx.type === 'payment' || tx.type === 'bill' || (tx.type === 'journal' && tx.netEffect <= 0)) {
+            group.creditTotal += Number(tx.amount || 0);
           }
         });
 
@@ -1939,17 +1931,17 @@ export default function CustomerStatementView({
                 </div>
 
                 <div className="hidden md:block overflow-x-auto max-h-[75vh] overflow-y-auto">
-                  <table className="w-full table-fixed text-sm relative" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                  <table className="w-full text-sm relative" style={{ fontVariantNumeric: 'tabular-nums' }}>
                     <thead className="sticky top-0 bg-gray-50 text-[10px] uppercase text-gray-500 font-bold border-b border-gray-200 z-10 shadow-sm">
                       <tr>
-                        <th className="px-3 py-3 text-left w-28 whitespace-nowrap tracking-wider shrink-0">Date</th>
-                        <th className="w-[36px] text-center px-1 py-3 shrink-0" title="Clip column"></th>
-                        {statementMode === 'group' && <th className="px-3 py-3 text-left w-48 whitespace-nowrap tracking-wider shrink-0">Firm</th>}
-                        <th className="px-3 py-3 text-left w-36 whitespace-nowrap tracking-wider shrink-0">Type</th>
-                        <th className="px-4 py-3 text-left tracking-wider">Document & Details</th>
-                        <th className="px-3 py-3 text-right whitespace-nowrap tracking-wider w-28 shrink-0">Debit</th>
-                        <th className="px-3 py-3 text-right whitespace-nowrap tracking-wider w-28 shrink-0">Credit</th>
-                        <th className="px-4 py-3 text-right tracking-wider w-36 whitespace-nowrap shrink-0">
+                        <th className="px-3 py-3 text-left w-28 whitespace-nowrap tracking-wider">Date</th>
+                        <th className="w-[36px] text-center px-1 py-3" title="Clip column"></th>
+                        {statementMode === 'group' && <th className="px-3 py-3 text-left whitespace-nowrap tracking-wider">Firm</th>}
+                        <th className="px-3 py-3 text-left whitespace-nowrap tracking-wider">Type</th>
+                        <th className="px-4 py-3 text-left tracking-wider w-full min-w-[200px]">Document & Details</th>
+                        <th className="px-3 py-3 text-right whitespace-nowrap tracking-wider w-28">Debit</th>
+                        <th className="px-3 py-3 text-right whitespace-nowrap tracking-wider w-28">Credit</th>
+                        <th className="px-4 py-3 text-right tracking-wider w-36 whitespace-nowrap">
                           Running Balance
                         </th>
                       </tr>
@@ -2031,12 +2023,23 @@ export default function CustomerStatementView({
                                 {mg.creditTotal > 0 ? fmt(mg.creditTotal) : '—'}
                               </td>
 
-                              {/* Monthly Closing Running Balance */}
+                              {/* Monthly Net Movement */}
                               <td className="px-4 py-2.5 text-right whitespace-nowrap align-middle">
-                                <span className={`text-[11.5px] tabular-nums font-black flex items-center justify-end ${mg.monthEndBalance < 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
-                                  <BalanceStateIndicator balance={mg.monthEndBalance} />
-                                  {fmtBalance(mg.monthEndBalance)}
-                                </span>
+                                {(() => {
+                                  const movement = calculateMonthlyNetMovement(mg.debitTotal, mg.creditTotal);
+                                  const pres = getMonthlyNetMovementPresentation(movement);
+                                  const colorCls =
+                                    pres.tone === 'positive'
+                                      ? 'text-rose-600'
+                                      : pres.tone === 'negative'
+                                        ? 'text-emerald-600'
+                                        : 'text-slate-500';
+                                  return (
+                                    <span className={`text-[11.5px] tabular-nums font-black flex items-center justify-end ${colorCls}`}>
+                                      {pres.text}
+                                    </span>
+                                  );
+                                })()}
                               </td>
                             </tr>
 
@@ -2058,10 +2061,10 @@ export default function CustomerStatementView({
                                     onClick={(tx.type === 'bill' || tx.type === 'invoice') ? (e) => toggleTxExpand(tx.id, tx.type, e) : undefined}
                                     style={{ cursor: (tx.type === 'bill' || tx.type === 'invoice') ? 'pointer' : 'default' }}
                                   >
-                                    <td className="px-3 py-2 text-[10.5px] text-gray-500 whitespace-nowrap align-top">
+                                    <td className="px-3 py-1.5 text-[10.5px] text-gray-500 whitespace-nowrap align-middle">
                                       {fmtDateTime(tx.datetime || tx.date)}
                                     </td>
-                                    <td className="w-[36px] text-center px-1 py-2 align-top">
+                                    <td className="w-[36px] text-center px-1 py-1.5 align-middle">
                                       <button 
                                         onClick={(e) => { e.stopPropagation(); setClipFromIndex(s.transactions.indexOf(tx)); }}
                                         className={`text-gray-300 hover:text-blue-500 transition-colors print:hidden focus:opacity-100 ${clipIdx === s.transactions.indexOf(tx) ? 'opacity-100 text-blue-600' : 'opacity-0 group-hover:opacity-100'}`}
@@ -2071,21 +2074,18 @@ export default function CustomerStatementView({
                                       </button>
                                     </td>
                                     {isGroupMode && (
-                                      <td className="px-3 py-2 align-top whitespace-nowrap">
+                                      <td className="px-3 py-1.5 align-middle whitespace-nowrap">
                                         {(() => {
                                           const fc = firmColors[tx.firmId] || { bg: 'bg-gray-50', text: 'text-gray-600', border: 'border-gray-200' };
                                           return (
-                                            <span 
-                                              title={tx.firmName}
-                                              className={`inline-block truncate max-w-[170px] px-2 py-0.5 rounded border border-opacity-80 text-[10px] font-bold uppercase tracking-wide shadow-sm align-middle ${fc.bg} ${fc.text} ${fc.border}`}
-                                            >
+                                            <span className={`inline-flex items-center px-2 py-0.5 rounded border border-opacity-80 text-[10px] font-bold uppercase tracking-wide shadow-sm ${fc.bg} ${fc.text} ${fc.border}`}>
                                               {tx.firmName}
                                             </span>
                                           );
                                         })()}
                                       </td>
                                     )}
-                                    <td className="px-3 py-2 align-top whitespace-nowrap">
+                                    <td className="px-3 py-1.5 align-middle whitespace-nowrap">
                                       {(() => {
                                         if (tx.type === 'invoice') return (
                                           <div className="flex items-center gap-1.5">
@@ -2106,9 +2106,9 @@ export default function CustomerStatementView({
                                         return <span className="inline-flex items-center px-1.5 py-0.5 rounded border border-gray-200 bg-gray-50 text-[9px] font-bold text-gray-500 uppercase tracking-wide">{tx.type}</span>;
                                       })()}
                                     </td>
-                                    <td className="px-4 py-2 align-top">
-                                      <div className="flex items-start gap-2.5">
-                                        <div className="w-5 shrink-0 flex justify-center pt-0.5 print:hidden">
+                                    <td className="px-4 py-1.5 align-middle">
+                                      <div className="flex items-center gap-2.5">
+                                        <div className="w-5 shrink-0 flex justify-center print:hidden">
                                           {!calcEntries.some(e => e.id === tx.id) ? (
                                             <button 
                                               onClick={(e) => { e.stopPropagation(); addCalcEntry(tx); }}
@@ -2151,20 +2151,20 @@ export default function CustomerStatementView({
 
                                             return (
                                               <>
-                                                <div className="flex items-start gap-1.5 text-[11px] font-medium text-blue-700 underline-offset-2 flex-wrap">
+                                                <div className="flex items-center gap-1.5 text-[11px] font-medium text-blue-700 underline-offset-2">
                                                   {tx.zohoUrl ? (
                                                     <a 
                                                       href={tx.zohoUrl} 
                                                       target="_blank" 
                                                       rel="noreferrer" 
                                                       onClick={(e) => e.stopPropagation()}
-                                                      className="hover:text-blue-900 hover:underline inline-flex items-center gap-1 break-words whitespace-normal"
+                                                      className="hover:text-blue-900 hover:underline flex items-center gap-1 truncate"
                                                     >
-                                                      <span className="break-words whitespace-normal">{detailsText}</span>
+                                                      <span className="truncate">{detailsText}</span>
                                                       <span className="text-[9px] shrink-0">↗</span>
                                                     </a>
                                                   ) : (
-                                                    <span className="break-words whitespace-normal">{detailsText}</span>
+                                                    <span className="truncate">{detailsText}</span>
                                                   )}
                                                   {draftStatuses[tx.id] && (
                                                     <span className="text-[8px] font-bold bg-orange-100 text-orange-600 px-1.5 py-0.5 rounded uppercase tracking-wider whitespace-nowrap leading-none border border-orange-200/50 shrink-0">
@@ -2181,7 +2181,7 @@ export default function CustomerStatementView({
                                                 {tx.type === 'invoice' ? (
                                                   <>
                                                     {tx.referenceNumber && tx.referenceNumber !== detailsText && (
-                                                      <span title={`Ref: ${tx.referenceNumber}`} className="text-[10px] text-gray-500 mt-0.5 leading-tight break-words whitespace-normal">
+                                                      <span title={`Ref: ${tx.referenceNumber}`} className="text-[10px] text-gray-500 mt-0.5 leading-tight truncate">
                                                         Ref: {tx.referenceNumber}
                                                       </span>
                                                     )}
@@ -2200,15 +2200,15 @@ export default function CustomerStatementView({
                                                       return (
                                                         <>
                                                           {showRef && (
-                                                            <span className="text-[11px] text-gray-500 mt-0.5 leading-tight break-words whitespace-normal">Ref: {refNum}</span>
+                                                            <span className="text-[11px] text-gray-500 mt-0.5 leading-tight truncate">Ref: {refNum}</span>
                                                           )}
                                                           {cleanDesc && (
-                                                            <div title={cleanDesc} className="mt-0.5 text-[#6B7280] italic text-[11px] leading-tight break-words whitespace-normal [overflow-wrap:anywhere]">
+                                                            <div title={cleanDesc} className="mt-0.5 text-[#6B7280] italic text-[11px] leading-tight truncate">
                                                               {cleanDesc}
                                                             </div>
                                                           )}
                                                           {showNotes && (
-                                                            <div title={cleanNotes} className="mt-0.5 text-[#6B7280] italic text-[11px] leading-tight break-words whitespace-normal [overflow-wrap:anywhere]">
+                                                            <div title={cleanNotes} className="mt-0.5 text-[#6B7280] italic text-[11px] leading-tight truncate">
                                                               {cleanNotes}
                                                             </div>
                                                           )}
@@ -2219,13 +2219,13 @@ export default function CustomerStatementView({
                                                 ) : (
                                                   <>
                                                     {tx.type === 'vendor_credit' && displayDesc && (
-                                                      <span title={displayDesc} className="text-[10px] text-gray-500 mt-0.5 leading-tight break-words whitespace-normal [overflow-wrap:anywhere]">{displayDesc}</span>
+                                                      <span title={displayDesc} className="text-[10px] text-gray-500 mt-0.5 leading-tight truncate">{displayDesc}</span>
                                                     )}
                                                     {tx.type !== 'payment' && tx.type !== 'vendor_credit' && tx.referenceNumber && tx.referenceNumber !== detailsText && (
-                                                      <span title={displayDesc} className="text-[10px] text-gray-500 mt-0.5 leading-tight break-words whitespace-normal [overflow-wrap:anywhere]">{displayDesc}</span>
+                                                      <span title={displayDesc} className="text-[10px] text-gray-500 mt-0.5 leading-tight truncate">{displayDesc}</span>
                                                     )}
                                                     {(tx.type === 'payment' || tx.type === 'vendor_payment') && (tx.notes || tx.paymentDescription) && (
-                                                      <div title={tx.notes || tx.paymentDescription} className="mt-0.5 text-[#6B7280] italic text-[11px] leading-tight break-words whitespace-normal [overflow-wrap:anywhere]">
+                                                      <div title={tx.notes || tx.paymentDescription} className="mt-0.5 text-[#6B7280] italic text-[11px] leading-tight truncate">
                                                         {tx.notes || tx.paymentDescription}
                                                       </div>
                                                     )}
@@ -2238,15 +2238,15 @@ export default function CustomerStatementView({
                                       </div>
                                     </td>
                                     {/* DEBIT Column */}
-                                    <td className="px-3 py-2 text-right text-[11.5px] font-semibold whitespace-nowrap align-top tabular-nums text-slate-800">
-                                      {tx.netEffect > 0 ? fmt((tx.debit !== undefined && tx.debit > 0) ? tx.debit : (tx.amount || tx.netEffect)) : '—'}
+                                    <td className="px-3 py-1.5 text-right text-[11.5px] font-semibold whitespace-nowrap align-middle tabular-nums text-slate-800">
+                                      {(tx.debit !== undefined && tx.debit > 0) ? fmt(tx.debit) : ((tx.type === 'invoice' || tx.type === 'vendor_payment' || tx.type === 'vendor_credit' || (tx.type === 'journal' && tx.netEffect > 0)) ? fmt(tx.amount) : '—')}
                                     </td>
                                     {/* CREDIT Column */}
-                                    <td className="px-3 py-2 text-right text-[11.5px] font-semibold whitespace-nowrap align-top tabular-nums text-slate-800">
-                                      {tx.netEffect < 0 ? fmt((tx.credit !== undefined && tx.credit > 0) ? tx.credit : (tx.amount || Math.abs(tx.netEffect))) : '—'}
+                                    <td className="px-3 py-1.5 text-right text-[11.5px] font-semibold whitespace-nowrap align-middle tabular-nums text-slate-800">
+                                      {(tx.credit !== undefined && tx.credit > 0) ? fmt(tx.credit) : ((tx.type === 'payment' || tx.type === 'bill' || (tx.type === 'journal' && tx.netEffect <= 0)) ? fmt(tx.amount) : '—')}
                                     </td>
                                     {/* RUNNING BALANCE */}
-                                    <td className="px-4 py-2 text-right whitespace-nowrap align-top">
+                                    <td className="px-4 py-1.5 text-right whitespace-nowrap align-middle">
                                       {(() => {
                                         const b = tx.balanceAfter;
                                         const isZero = b === 0 || Math.abs(b) < 0.01;
@@ -2396,12 +2396,23 @@ export default function CustomerStatementView({
                                   ({mg.transactions.length} txn{mg.transactions.length === 1 ? '' : 's'})
                                 </span>
                               </div>
-                              {/* Monthly Closing Running Balance */}
+                              {/* Monthly Net Movement */}
                               <div className="text-right shrink-0">
-                                <span className={`text-xs font-black tabular-nums flex items-center justify-end ${mg.monthEndBalance < 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
-                                  <BalanceStateIndicator balance={mg.monthEndBalance} />
-                                  {fmtBalance(mg.monthEndBalance)}
-                                </span>
+                                {(() => {
+                                  const movement = calculateMonthlyNetMovement(mg.debitTotal, mg.creditTotal);
+                                  const pres = getMonthlyNetMovementPresentation(movement);
+                                  const colorCls =
+                                    pres.tone === 'positive'
+                                      ? 'text-rose-600'
+                                      : pres.tone === 'negative'
+                                        ? 'text-emerald-600'
+                                        : 'text-slate-500';
+                                  return (
+                                    <span className={`text-xs font-black tabular-nums flex items-center justify-end ${colorCls}`}>
+                                      {pres.text}
+                                    </span>
+                                  );
+                                })()}
                               </div>
                             </div>
 
@@ -2430,20 +2441,10 @@ export default function CustomerStatementView({
                                     key={tx.id} 
                                     className={`p-4 bg-white hover:bg-blue-50/80 transition-all flex flex-col gap-3 relative ${calcEntries.some(e => e.id === tx.id) ? 'bg-purple-50/50' : ''}`}
                                   >
-                                    {/* Header: Date, Firm & Type */}
-                                    <div className="flex justify-between items-center gap-2">
-                                      <div className="flex items-center gap-1.5 flex-wrap">
-                                        <span className="text-[11px] text-gray-500 font-medium">{fmtDateTime(tx.datetime || tx.date)}</span>
-                                        {statementMode === 'group' && tx.firmName && (
-                                          <span 
-                                            title={tx.firmName}
-                                            className={`inline-block truncate max-w-[120px] px-1.5 py-0.5 rounded border border-opacity-80 text-[9px] font-bold uppercase tracking-wide ${(firmColors[tx.firmId] || { bg: 'bg-gray-50', text: 'text-gray-600', border: 'border-gray-200' }).bg} ${(firmColors[tx.firmId] || { bg: 'bg-gray-50', text: 'text-gray-600', border: 'border-gray-200' }).text} ${(firmColors[tx.firmId] || { bg: 'bg-gray-50', text: 'text-gray-600', border: 'border-gray-200' }).border}`}
-                                          >
-                                            {tx.firmName}
-                                          </span>
-                                        )}
-                                      </div>
-                                      <span className="text-[10px] font-bold text-gray-500 uppercase tracking-wider shrink-0">
+                                    {/* Header: Date & Type */}
+                                    <div className="flex justify-between items-center">
+                                      <span className="text-[11px] text-gray-500 font-medium">{fmtDateTime(tx.datetime || tx.date)}</span>
+                                      <span className="text-[10px] font-bold text-gray-500 uppercase tracking-wider">
                                         {isInvoice ? 'Invoice' : isPayment ? 'Payment' : tx.type === 'vendor_payment' ? 'Vendor Pmt' : tx.type === 'vendor_credit' ? 'Vendor Credit Note' : tx.type === 'journal' ? 'JOURNAL' : 'Purchase Bill'}
                                       </span>
                                     </div>
@@ -2558,11 +2559,11 @@ export default function CustomerStatementView({
                                     <div className="grid grid-cols-2 gap-4 pt-2 border-t border-gray-50">
                                       <div className="flex flex-col gap-0.5">
                                         <span className="text-[10px] text-gray-400 font-medium">Inv Amt</span>
-                                        <span className="text-xs font-bold text-gray-700">{tx.netEffect > 0 ? fmt((tx.debit !== undefined && tx.debit > 0) ? tx.debit : (tx.amount || tx.netEffect)) : '—'}</span>
+                                        <span className="text-xs font-bold text-gray-700">{(tx.debit !== undefined && tx.debit > 0) ? fmt(tx.debit) : ((tx.netEffect > 0 || tx.type === 'invoice' || tx.type === 'vendor_payment' || tx.type === 'vendor_credit') ? fmt(tx.amount) : '—')}</span>
                                       </div>
                                       <div className="flex flex-col gap-0.5 text-right">
                                         <span className="text-[10px] text-gray-400 font-medium">Pay Amt</span>
-                                        <span className="text-xs font-bold text-gray-700">{tx.netEffect < 0 ? fmt((tx.credit !== undefined && tx.credit > 0) ? tx.credit : (tx.amount || Math.abs(tx.netEffect))) : '—'}</span>
+                                        <span className="text-xs font-bold text-gray-700">{(tx.credit !== undefined && tx.credit > 0) ? fmt(tx.credit) : ((tx.netEffect < 0 || tx.type === 'payment' || tx.type === 'bill') ? fmt(tx.amount) : '—')}</span>
                                       </div>
                                     </div>
 

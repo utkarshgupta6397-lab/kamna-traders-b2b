@@ -23,6 +23,7 @@ function extractSolarPanelWattage(productName: string): number | null {
   return null;
 }
 import { renderStatementToPdf, cleanDescription } from '@/lib/zoho/pdf-statement-renderer';
+import { buildCustomerStatementFilename } from '@/lib/zoho/statement-filename';
 
 interface Customer {
   id: string;
@@ -339,14 +340,22 @@ export default function MobileCustomerStatementClient({ userName }: { userName: 
         isExpanded: false,
         clipFromIndex: null,
         firmColors: {},
-        generatedBy: userName
+        generatedBy: userName,
+        startDate: dateFrom || undefined,
+        endDate: dateTo || undefined,
+        fullTransactions: statement.data.transactions,
+        fullOpeningBalance: statement.data.openingBalance,
+        fullStatementStartDate: (statement.data as any).statementStartDate,
       });
-      
-      let safeName = statement.data.customer.contactName || 'CUSTOMER';
-      safeName = safeName.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_|_$/g, '');
-      const dateStr = new Date().toISOString().slice(0, 10);
-      
-      doc.save(`${safeName}_STATEMENT_${dateStr}.pdf`);
+
+      const fileName = buildCustomerStatementFilename({
+        customerName: statement.data.customer.contactName,
+        startDate: dateFrom || undefined,
+        endDate: dateTo || undefined,
+        transactions: dateFilteredTransactions,
+      });
+
+      doc.save(fileName);
       toast.success('Downloaded successfully', { id: tId });
     } catch (err) {
       console.error(err);

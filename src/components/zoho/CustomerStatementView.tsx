@@ -20,6 +20,11 @@ import {
   getOpeningBalancePresentation, cleanDescription,
   renderStatementToPdf 
 } from '@/lib/zoho/pdf-statement-renderer';
+import {
+  calculateMonthlyNetMovement,
+  getMonthlyNetMovementPresentation,
+} from '@/lib/zoho/monthly-summary';
+import { buildCustomerStatementFilename } from '@/lib/zoho/statement-filename';
 // ─── Types ───────────────────────────────────────────────────────────────────
 
 // Re-using types from pdf-statement-renderer.ts
@@ -507,12 +512,19 @@ export default function CustomerStatementView() {
       toast.loading('Preparing Print...', { id: 'print-stmt' });
       const jsPDF = (await import('jspdf')).default;
       const autoTable = (await import('jspdf-autotable')).default;
-      const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+      const orientation = sToPrint.isGroup ? 'landscape' : 'portrait';
+      const doc = new jsPDF({ orientation, unit: 'mm', format: 'a4' });
+      const { start: filterStartDate, end: filterEndDate } = getDateFilterRange(dateFilter);
       await renderStatementToPdf(doc, autoTable, sToPrint, {
         isExpanded,
         clipFromIndex,
         firmColors,
-        generatedBy: userName
+        generatedBy: userName,
+        startDate: filterStartDate,
+        endDate: filterEndDate,
+        fullTransactions: s?.transactions,
+        fullOpeningBalance: s?.openingBalance,
+        fullStatementStartDate: (s as any)?.statementStartDate,
       });
 
       const pdfBlob = doc.output('blob');
@@ -560,18 +572,29 @@ export default function CustomerStatementView() {
 
       const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
 
+      const { start: filterStartDate, end: filterEndDate } = getDateFilterRange(dateFilter);
       await renderStatementToPdf(doc, autoTable, sToPrint, {
         isExpanded,
         clipFromIndex,
         firmColors,
-        generatedBy: userName
+        generatedBy: userName,
+        startDate: filterStartDate,
+        endDate: filterEndDate,
+        fullTransactions: s?.transactions,
+        fullOpeningBalance: s?.openingBalance,
+        fullStatementStartDate: (s as any)?.statementStartDate,
       });
 
-      let safeName = sToPrint.customer.contactName || 'CUSTOMER';
-      if (sToPrint.isGroup) safeName = 'GROUP';
-      safeName = safeName.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_|_$/g, '');
-      const dateStr = new Date().toISOString().slice(0, 10);
-      const fileName = `${safeName}_STATEMENT_${dateStr}.pdf`;
+      const fileName = buildCustomerStatementFilename({
+        customerName: sToPrint.customer?.contactName,
+        isGroup: Boolean(sToPrint.isGroup),
+        groupCount: Array.isArray(sToPrint.groupFirms) ? sToPrint.groupFirms.length : undefined,
+        startDate: filterStartDate,
+        endDate: filterEndDate,
+        statementStartDate: sToPrint.statementStartDate,
+        statementEndDate: sToPrint.statementEndDate,
+        transactions: sToPrint.transactions,
+      });
 
       const blobUrl = doc.output('bloburl');
 
@@ -2000,20 +2023,20 @@ export default function CustomerStatementView() {
                                 {mg.creditTotal > 0 ? fmt(mg.creditTotal) : '—'}
                               </td>
 
-                              {/* Monthly Net Movement (Debit - Credit) */}
+                              {/* Monthly Net Movement */}
                               <td className="px-4 py-2.5 text-right whitespace-nowrap align-middle">
                                 {(() => {
-                                  const net = mg.debitTotal - mg.creditTotal;
-                                  const isZero = Math.abs(net) < 0.01;
-                                  if (isZero) {
-                                    return <span className="text-[11.5px] tabular-nums font-black text-gray-400">—</span>;
-                                  }
-                                  const isPositive = net > 0;
-                                  const colorClass = isPositive ? 'text-rose-600' : 'text-emerald-600';
+                                  const movement = calculateMonthlyNetMovement(mg.debitTotal, mg.creditTotal);
+                                  const pres = getMonthlyNetMovementPresentation(movement);
+                                  const colorCls =
+                                    pres.tone === 'positive'
+                                      ? 'text-rose-600'
+                                      : pres.tone === 'negative'
+                                        ? 'text-emerald-600'
+                                        : 'text-slate-500';
                                   return (
-                                    <span className={`text-[11.5px] tabular-nums font-black flex items-center justify-end ${colorClass}`}>
-                                      <BalanceStateIndicator balance={net} />
-                                      {fmtBalance(net)}
+                                    <span className={`text-[11.5px] tabular-nums font-black flex items-center justify-end ${colorCls}`}>
+                                      {pres.text}
                                     </span>
                                   );
                                 })()}
@@ -2376,15 +2399,17 @@ export default function CustomerStatementView() {
                               {/* Monthly Net Movement */}
                               <div className="text-right shrink-0">
                                 {(() => {
-                                  const net = mg.debitTotal - mg.creditTotal;
-                                  const isZero = Math.abs(net) < 0.01;
-                                  if (isZero) return <span className="text-xs font-bold text-gray-400">—</span>;
-                                  const isPositive = net > 0;
-                                  const colorClass = isPositive ? 'text-rose-600' : 'text-emerald-600';
+                                  const movement = calculateMonthlyNetMovement(mg.debitTotal, mg.creditTotal);
+                                  const pres = getMonthlyNetMovementPresentation(movement);
+                                  const colorCls =
+                                    pres.tone === 'positive'
+                                      ? 'text-rose-600'
+                                      : pres.tone === 'negative'
+                                        ? 'text-emerald-600'
+                                        : 'text-slate-500';
                                   return (
-                                    <span className={`text-xs font-black tabular-nums flex items-center justify-end ${colorClass}`}>
-                                      <BalanceStateIndicator balance={net} />
-                                      {fmtBalance(net)}
+                                    <span className={`text-xs font-black tabular-nums flex items-center justify-end ${colorCls}`}>
+                                      {pres.text}
                                     </span>
                                   );
                                 })()}

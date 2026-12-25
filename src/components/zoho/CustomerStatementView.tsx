@@ -203,9 +203,19 @@ export function getDateFilterRange(type: DateFilterType, refDate = new Date()): 
 
 // ─── Page ────────────────────────────────────────────────────────────────────
 
-export default function CustomerStatementView() {
+export interface CustomerStatementViewProps {
+  initialCustomerId?: string;
+  isModal?: boolean;
+  onClose?: () => void;
+}
+
+export default function CustomerStatementView({
+  initialCustomerId: propInitialCustomerId,
+  isModal: _isModal,
+  onClose: _onClose,
+}: CustomerStatementViewProps = {}) {
   const searchParams = useSearchParams();
-  const initialCustomerId = searchParams?.get('customerId') || '';
+  const initialCustomerId = propInitialCustomerId || searchParams?.get('customerId') || '';
   const isLocked = !!initialCustomerId;
 
   const [customerId, setCustomerId] = useState(initialCustomerId);

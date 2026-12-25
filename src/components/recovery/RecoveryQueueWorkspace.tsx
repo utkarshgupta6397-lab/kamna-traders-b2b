@@ -38,6 +38,8 @@ import {
 import toast from 'react-hot-toast';
 import CustomerStatementView from '@/components/zoho/CustomerStatementView';
 import DualRangeSlider from './DualRangeSlider';
+import DownloadRecoveryReportModal from './DownloadRecoveryReportModal';
+import type { RecoveryReportFormat } from '@/lib/recovery/portfolio-recovery-metrics';
 import {
   generateRecoveryReportPdf,
   BatchPdfProgress,
@@ -171,6 +173,8 @@ export default function RecoveryQueueWorkspace() {
   const [releasedTaskIds, setReleasedTaskIds] = useState<Set<string>>(new Set());
   const [downloadingReport, setDownloadingReport] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState<BatchPdfProgress | null>(null);
+  const [showDownloadModal, setShowDownloadModal] = useState(false);
+  const [selectedReportFormat, setSelectedReportFormat] = useState<RecoveryReportFormat>('singlet');
 
   // Sync Cooldown & Loading State
   const [syncCooldownRemaining, setSyncCooldownRemaining] = useState(0);
@@ -539,8 +543,24 @@ export default function RecoveryQueueWorkspace() {
   };
 
   // Download Report handler (reusing authoritative batch PDF generator)
-  const handleDownloadReport = async () => {
+  const handleDownloadReport = async (formatOverride?: RecoveryReportFormat) => {
     if (downloadingReport) return;
+    const format: RecoveryReportFormat =
+      typeof formatOverride === 'string' ? formatOverride : selectedReportFormat;
+
+    // Capture a consistent filter snapshot at confirmation time
+    const filterSnapshot = {
+      sortBy,
+      sortOrder,
+      q: debouncedSearch,
+      salesperson: selectedSalesperson,
+      aging: selectedAging,
+      minAmount,
+      maxAmount,
+      dueFrom,
+      dueTo,
+    };
+
     setDownloadingReport(true);
     setDownloadProgress(null);
 
@@ -548,17 +568,17 @@ export default function RecoveryQueueWorkspace() {
       // 1. Fetch complete filtered dataset matching current active filters and sorting across all pages
       const params = new URLSearchParams({
         all: 'true',
-        sortBy,
-        sortOrder,
+        sortBy: filterSnapshot.sortBy,
+        sortOrder: filterSnapshot.sortOrder,
       });
 
-      if (debouncedSearch) params.set('q', debouncedSearch);
-      if (selectedSalesperson) params.set('salesperson', selectedSalesperson);
-      if (selectedAging) params.set('aging', selectedAging);
-      if (minAmount) params.set('minAmount', minAmount);
-      if (maxAmount) params.set('maxAmount', maxAmount);
-      if (dueFrom) params.set('dueFrom', dueFrom);
-      if (dueTo) params.set('dueTo', dueTo);
+      if (filterSnapshot.q) params.set('q', filterSnapshot.q);
+      if (filterSnapshot.salesperson) params.set('salesperson', filterSnapshot.salesperson);
+      if (filterSnapshot.aging) params.set('aging', filterSnapshot.aging);
+      if (filterSnapshot.minAmount) params.set('minAmount', filterSnapshot.minAmount);
+      if (filterSnapshot.maxAmount) params.set('maxAmount', filterSnapshot.maxAmount);
+      if (filterSnapshot.dueFrom) params.set('dueFrom', filterSnapshot.dueFrom);
+      if (filterSnapshot.dueTo) params.set('dueTo', filterSnapshot.dueTo);
 
       const res = await fetch(`/api/accounts/recovery/queue?${params.toString()}`);
       const json = await res.json();
@@ -621,8 +641,12 @@ export default function RecoveryQueueWorkspace() {
 
       await generateRecoveryReportPdf(batchInputs, {
         refreshedBy: 'Admin',
+        format,
+        transactionLimit: 15,
+        exposureCustomerLimit: 5,
         onProgress: setDownloadProgress,
       });
+      setShowDownloadModal(false);
     } catch (err: any) {
       console.error('[Download Report Error]', err);
       toast.error(err.message || 'Failed to generate report');
@@ -770,7 +794,7 @@ export default function RecoveryQueueWorkspace() {
           </button>
 
           <button
-            onClick={handleDownloadReport}
+            onClick={() => setShowDownloadModal(true)}
             disabled={loading || downloadingReport || totalCount === 0}
             className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#1A2766] hover:bg-[#25368a] text-white transition-all shadow-xs disabled:opacity-50 cursor-pointer"
             title="Download full filtered recovery report (PDF)"
@@ -1725,7 +1749,29 @@ export default function RecoveryQueueWorkspace() {
         </div>
       </div>
 
-      {/* ── 7. Right-Side Customer Statement Modal Drawer ── */}
+      {/* ── 7. Download Format Selection Modal ── */}
+      <DownloadRecoveryReportModal
+        isOpen={showDownloadModal}
+        selectedFormat={selectedReportFormat}
+        onSelectFormat={setSelectedReportFormat}
+        customerCount={totalCount}
+        filterScopeSummary={
+          [
+            debouncedSearch ? `Search: "${debouncedSearch}"` : null,
+            selectedSalesperson ? `Salesperson: ${selectedSalesperson}` : null,
+            selectedAging ? `Aging: ${selectedAging}` : null,
+            minAmount || maxAmount ? `Amount filtered` : null,
+            dueFrom || dueTo ? `Due date filtered` : null,
+          ]
+            .filter(Boolean)
+            .join(' · ') || 'All active recovery accounts'
+        }
+        isGenerating={downloadingReport}
+        onCancel={() => setShowDownloadModal(false)}
+        onConfirm={() => handleDownloadReport(selectedReportFormat)}
+      />
+
+      {/* ── 8. Right-Side Customer Statement Modal Drawer ── */}
       {activeStatementCustomerId && (
         <div className="fixed inset-0 z-50 flex justify-end">
           {/* Backdrop */}

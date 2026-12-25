@@ -836,13 +836,19 @@ async function runTests() {
     assert(
       generatorCode.includes('export async function generateRecoveryReportPdf') &&
         generatorCode.includes('Portfolio Recovery Report') &&
-        generatorCode.includes('Recovery Statements - ') &&
-        generatorCode.includes('.pdf'),
+        generatorCode.includes('buildPortfolioRecoveryFilename') &&
+        generatorCode.includes('renderStatementToPdf'),
       'Shared generator implements generateRecoveryReportPdf producing Portfolio Recovery Report PDF'
     );
     assert(
-      generatorCode.includes("['Sr No', 'Customer Name', 'Invoices', 'Outstanding', 'Oldest Due', 'Statement Page']"),
-      'Cover page 2 Customer Summary Index retains exact original columns and headers'
+      generatorCode.includes("'Sr No'") &&
+        generatorCode.includes("'Customer Name'") &&
+        generatorCode.includes("'Flagged Invoices'") &&
+        generatorCode.includes("'Ledger Balance'") &&
+        generatorCode.includes("'Account Status'") &&
+        generatorCode.includes("'Oldest Overdue'") &&
+        generatorCode.includes("'Statement Page'"),
+      'Customer Summary Index includes all 7 authoritative columns'
     );
     assert(
       generatorCode.includes('renderStatementToPdf') &&

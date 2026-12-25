@@ -170,6 +170,7 @@ export function buildRollingFiveMonthChartData(params: {
   }>;
   isTruncated?: boolean;
   asOfDate?: string | Date;
+  includeLeadingInactiveMonths?: boolean;
 }): RollingChartDataset {
   const period = resolveRollingFiveMonthPeriod(params.asOfDate);
   const coverageStart =
@@ -267,7 +268,10 @@ export function buildRollingFiveMonthChartData(params: {
   // while preserving intermediate and trailing inactive months.
   const firstActiveIdx = rawMonthly.findIndex((m) => m.debit > 0 || m.credit > 0);
   const hasTransactions = firstActiveIdx !== -1;
-  const plottedMonthly = hasTransactions ? rawMonthly.slice(firstActiveIdx) : rawMonthly;
+  const plottedMonthly =
+    params.includeLeadingInactiveMonths || !hasTransactions
+      ? rawMonthly
+      : rawMonthly.slice(firstActiveIdx);
 
   const points: TrendChartPoint[] = [
     {
@@ -472,11 +476,13 @@ export interface TrendChartDimensions {
   totalHeight: number;
 }
 
-export function measureTrendChartDimensions(): TrendChartDimensions {
+export function measureTrendChartDimensions(options?: {
+  plotHeight?: number;
+}): TrendChartDimensions {
   const titleH = 4.8;
   const subtitleH = 3.8;
   const axisTitleH = 4.0;
-  const plotH = 35.0; // ~40% taller than earlier 25–31mm plot
+  const plotH = options?.plotHeight ?? 35.0; // ~40% taller than earlier 25–31mm plot
   const xLabelH = 5.5;
   const legendH = 6.0;
   return {
@@ -486,7 +492,7 @@ export function measureTrendChartDimensions(): TrendChartDimensions {
     plotH,
     xLabelH,
     legendH,
-    totalHeight: titleH + subtitleH + axisTitleH + plotH + xLabelH + legendH, // 59.1 mm
+    totalHeight: titleH + subtitleH + axisTitleH + plotH + xLabelH + legendH,
   };
 }
 
@@ -504,9 +510,10 @@ export function renderMonthlyTrendChart(
     subtitle?: string;
     unavailableReason?: string;
     hasTransactions?: boolean;
+    plotHeight?: number;
   }
 ): TrendChartDimensions {
-  const dims = measureTrendChartDimensions();
+  const dims = measureTrendChartDimensions({ plotHeight: params.plotHeight });
   const { x, y, width, pdfFont, points } = params;
 
   // Top accent line matching Statement Summary
@@ -527,8 +534,10 @@ export function renderMonthlyTrendChart(
     doc.text(params.subtitle, x + 1, y + 7.6);
   }
 
-  const leftAxisW = 13.5;
-  const rightAxisW = 14.5;
+  const isCompactWidth = width < 100;
+  const leftAxisW = isCompactWidth ? 11.5 : 13.5;
+  const rightAxisW = isCompactWidth ? 12.5 : 14.5;
+  const axisFontSize = isCompactWidth ? 5.0 : 5.8;
   const plotX = x + leftAxisW;
   const plotW = Math.max(30, width - leftAxisW - rightAxisW);
   const axisTitleY = y + dims.titleH + dims.subtitleH + 2.8;
@@ -553,12 +562,12 @@ export function renderMonthlyTrendChart(
 
   // Y-Axis Titles
   doc.setFont(pdfFont, 'bold');
-  doc.setFontSize(5.8);
+  doc.setFontSize(axisFontSize);
   doc.setTextColor(...TREND_CHART_COLORS.axisLabel);
-  doc.text('Debit / Credit', plotX - 1.5, axisTitleY, { align: 'right' });
+  doc.text('Debit / Credit', plotX - 1.2, axisTitleY, { align: 'right' });
 
   doc.setTextColor(...TREND_CHART_COLORS.balance);
-  doc.text('Running Balance', plotX + plotW + 1.5, axisTitleY, { align: 'left' });
+  doc.text('Running Balance', plotX + plotW + 1.2, axisTitleY, { align: 'left' });
 
   const yForLeft = (val: number): number => {
     const span = scale.leftMax - scale.leftMin || 1;
@@ -588,7 +597,7 @@ export function renderMonthlyTrendChart(
 
   // Right Y-axis tick labels (Navy, Running Balance)
   doc.setFont(pdfFont, 'normal');
-  doc.setFontSize(5.8);
+  doc.setFontSize(axisFontSize);
   doc.setTextColor(...TREND_CHART_COLORS.balance);
   for (const tick of scale.rightTicks) {
     const ty = yForRight(tick);
@@ -671,7 +680,7 @@ export function renderMonthlyTrendChart(
 
   // X-axis labels — display EVERY plotted month label (max 5 months + OB)
   doc.setFont(pdfFont, 'normal');
-  doc.setFontSize(5.8);
+  doc.setFontSize(axisFontSize);
   points.forEach((pt, idx) => {
     doc.setTextColor(...(pt.isOpening ? TREND_CHART_COLORS.balance : TREND_CHART_COLORS.axisLabel));
     doc.text(pt.label, getCenterX(idx), plotBottomY + 4.0, { align: 'center' });

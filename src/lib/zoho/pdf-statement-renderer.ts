@@ -1,8 +1,15 @@
+import { jsPDF } from 'jspdf';
+import { isNettingTransaction } from './customer-statement';
+import type { CustomerLayoutDiagnostics } from '../recovery/portfolio-recovery-metrics';
 import {
   calculateMonthlyNetMovement,
   getMonthlyNetMovementPresentation,
 } from './monthly-summary';
-import { resolveEffectiveStatementPeriod } from './statement-filename';
+import {
+  extractIsoDatePart,
+  formatDisplayDateIST,
+  resolveEffectiveStatementPeriod,
+} from './statement-filename';
 import {
   buildRollingFiveMonthChartData,
   measureTrendChartDimensions,
@@ -260,6 +267,8 @@ async function loadLogo(): Promise<string | null> {
 
 // ─── PDF Renderer v4 — Finance Grade Professional ─────────────────────────────
 
+export type StatementRenderContext = 'standalone' | 'portfolio-embedded';
+
 export async function renderStatementToPdf(
   doc: any,       // jsPDF instance
   autoTable: any, // jspdf-autotable plugin
@@ -268,6 +277,11 @@ export async function renderStatementToPdf(
     isExpanded: boolean;
     clipFromIndex: number | null;
     isBatchRecovery?: boolean;
+    renderContext?: StatementRenderContext;
+    transactionLimit?: number;
+    isBookletLayout?: boolean;
+    singlePagePerCustomer?: boolean;
+    showAllFiveMonths?: boolean;
     firmColors?: any;
     generatedBy?: string;
     startDate?: string | null;
@@ -277,7 +291,12 @@ export async function renderStatementToPdf(
     fullStatementStartDate?: string | null;
     chartAsOfDate?: string | Date;
   }
-) {
+): Promise<{ startPage: number; endPage: number; diagnostics?: CustomerLayoutDiagnostics }> {
+  const isEmbedded = (options.renderContext || 'standalone') === 'portfolio-embedded';
+  const isBookletLayout = Boolean(options.isBookletLayout);
+  const singlePagePerCustomer = options.singlePagePerCustomer ?? isEmbedded;
+  const showAllFiveMonths = options.showAllFiveMonths ?? isEmbedded;
+  const startPage: number = doc.internal.getNumberOfPages();
   // ─── Font Registration ────────────────────────────────────────────────────
   const { fontRegular, fontBold, logo } = await getCachedAssets();
 
@@ -327,14 +346,14 @@ export async function renderStatementToPdf(
   // ─── Page Geometry (Single Source of Truth) ───────────────────────────────
   const pageW           = doc.internal.pageSize.getWidth();
   const pageH           = doc.internal.pageSize.getHeight();
-  const margin          = 12;                    // 12 mm each side → 186 mm usable on A4
+  const margin          = isBookletLayout ? 7.5 : 12; // 7.5mm on A5 booklet, 12mm on A4
   const colW            = pageW - margin * 2;
   const contLogoH       = 7.5;
   const contLogoY       = 6.5;
   const contDividerY    = contLogoY + contLogoH + 3; // 17.0 mm
   const contContentY    = contDividerY + 3.5;        // 20.5 mm
-  const footerHeight    = 16;                        // compact footer height (mm)
-  const footerClearance = 4;                         // gap between table/summary and footer
+  const footerHeight    = isEmbedded ? (isBookletLayout ? 11 : 12.5) : 16;
+  const footerClearance = isEmbedded ? 2.5 : 4;
   const footerY         = pageH - margin - footerHeight;
   const contentEndY     = footerY - footerClearance;
   const marginBottom    = pageH - contentEndY;       // exact AutoTable bottom margin
@@ -347,6 +366,8 @@ export async function renderStatementToPdf(
   const cGreen: [number, number, number] = [5,   150, 105];
 
   // ─── Clip / Truncation ───────────────────────────────────────────────────
+  const allUnfilteredTxs = (s.transactions || []).filter(t => !isNettingTransaction(t));
+  const totalTxCount = allUnfilteredTxs.length;
   let visibleTxs = s.transactions;
   let isTruncated = false;
   const isGroup = !!(s as any).isGroup;
@@ -357,14 +378,15 @@ export async function renderStatementToPdf(
     endDate: options.endDate,
     statementStartDate: (s as any).statementStartDate,
     statementEndDate: (s as any).statementEndDate,
-    transactions: visibleTxs,
+    transactions: allUnfilteredTxs,
   });
 
   // ─── Financial Summaries ─────────────────────────────────────────────────
   let openingBal = s.openingBalance;
+  const txLimit = Math.max(1, options.transactionLimit ?? 15);
   if (options.isBatchRecovery) {
-    visibleTxs = visibleTxs.slice(-30);
-    if (s.transactions.length > 30) {
+    visibleTxs = allUnfilteredTxs.slice(-txLimit);
+    if (totalTxCount > txLimit) {
       isTruncated = true;
       openingBal = visibleTxs.length > 0
         ? (visibleTxs[0].balanceAfter - visibleTxs[0].netEffect)
@@ -372,14 +394,36 @@ export async function renderStatementToPdf(
     }
   }
 
+  // Displayed transaction date range (distinct from full retrieval period when truncated)
+  const firstVisibleIso = visibleTxs.length > 0
+    ? extractIsoDatePart(visibleTxs[0].date || visibleTxs[0].datetime)
+    : null;
+  const lastVisibleIso = visibleTxs.length > 0
+    ? extractIsoDatePart(visibleTxs[visibleTxs.length - 1].date || visibleTxs[visibleTxs.length - 1].datetime)
+    : null;
+  let displayedPeriodStr =
+    firstVisibleIso && lastVisibleIso
+      ? `${formatDisplayDateIST(firstVisibleIso)} \u2013 ${formatDisplayDateIST(lastVisibleIso)}`
+      : effectivePeriod.displayPeriod;
+
+  // Detect whether the transaction cut starts mid-month (only for embedded portfolio statements)
+  const firstVisibleMonthKey = firstVisibleIso ? firstVisibleIso.slice(0, 7) : '';
+  let omittedInFirstMonth =
+    isEmbedded && isTruncated && firstVisibleMonthKey
+      ? allUnfilteredTxs
+          .slice(0, Math.max(0, totalTxCount - txLimit))
+          .filter((t) => extractIsoDatePart(t.date || t.datetime)?.slice(0, 7) === firstVisibleMonthKey)
+          .length
+      : 0;
+
   const openingPres   = getOpeningBalancePresentation(openingBal);
-  const totalDebit    = visibleTxs
+  let totalDebit    = visibleTxs
     .filter(t => Number(t.netEffect) > 0)
     .reduce((a, t) => a + Math.abs(Number(t.netEffect)), 0);
-  const totalCredit   = visibleTxs
+  let totalCredit   = visibleTxs
     .filter(t => Number(t.netEffect) < 0)
     .reduce((a, t) => a + Math.abs(Number(t.netEffect)), 0);
-  const statementNetMovement = calculateMonthlyNetMovement(totalDebit, totalCredit);
+  let statementNetMovement = calculateMonthlyNetMovement(totalDebit, totalCredit);
 
   // ─── Y Cursor ────────────────────────────────────────────────────────────
   let currentY = 10;
@@ -388,10 +432,9 @@ export async function renderStatementToPdf(
   // PAGE 1 HEADER — Single Customer Statement
   // ═════════════════════════════════════════════════════════════════════════
   if (!isGroup) {
-    const logoH    = 10;
+    const logoH    = isEmbedded && isBookletLayout ? 8 : 10;
     const logoW    = logoH * (599 / 579);
-    const logoY    = 8;
-    const dividerY = logoY + 15.5;
+    const logoY    = isEmbedded ? 7 : 8;
 
     // Logo
     if (logo) {
@@ -399,51 +442,73 @@ export async function renderStatementToPdf(
     }
 
     // Left: Title block
-    const titleX = margin + logoW + 4;
-    doc.setFontSize(12);
+    const titleX = margin + logoW + (isEmbedded && isBookletLayout ? 3 : 4);
+    doc.setFontSize(isEmbedded && isBookletLayout ? 11 : 12);
     doc.setFont(pdfFont, 'bold');
     doc.setTextColor(...cDark);
-    doc.text('Customer Statement', titleX, logoY + 4.5);
+    doc.text('Customer Statement', titleX, logoY + 4.2);
 
-    doc.setFontSize(7.5);
+    doc.setFontSize(isEmbedded && isBookletLayout ? 6.8 : 7.5);
     doc.setFont(pdfFont, 'normal');
     doc.setTextColor(...cSlate);
-    doc.text('Kamna Traders \u00b7 Receivables Ledger', titleX, logoY + 8.5);
+    doc.text('Kamna Traders \u00b7 Receivables Ledger', titleX, logoY + (isEmbedded && isBookletLayout ? 7.6 : 8.5));
 
-    doc.setFontSize(7);
-    doc.setFont(pdfFont, 'bold');
-    doc.setTextColor(...cNavy);
-    doc.text(`Statement Period: ${effectivePeriod.displayPeriod}`, titleX, logoY + 12.5);
-
-    // Right: Customer info block
+    // Right: Customer info block (wrapped up to 2 lines when embedded)
     const rightX = pageW - margin;
-    doc.setFontSize(10);
+    const fsName = isEmbedded && isBookletLayout ? 8.5 : 10;
+    doc.setFontSize(fsName);
     doc.setFont(pdfFont, 'bold');
     doc.setTextColor(...cDark);
-    let cName = s.customer.contactName || 'Customer';
-    const maxRightWidth = (pageW - margin * 2) * 0.44;
-    const fs10 = 10;
-    if (safeWidth(cName, fs10) > maxRightWidth) {
-      while (cName.length > 0 && safeWidth(cName + '...', fs10) > maxRightWidth) {
-        cName = cName.slice(0, -1);
-      }
-      cName += '...';
-    }
-    doc.text(cName, rightX, logoY + 4, { align: 'right' });
+    const cName = s.customer.contactName || 'Customer';
+    const maxRightWidth = (pageW - margin * 2) * (isEmbedded ? 0.48 : 0.44);
 
-    doc.setFontSize(7.5);
+    let infoY = logoY + 3.8;
+    if (isEmbedded) {
+      const nameLines = (doc.splitTextToSize(cName, maxRightWidth) as string[]).slice(0, 2);
+      const nameLineH = isBookletLayout ? 3.5 : 4.0;
+      nameLines.forEach((line, idx) => {
+        doc.text(line, rightX, infoY + idx * nameLineH, { align: 'right' });
+      });
+      infoY += nameLines.length * nameLineH;
+    } else {
+      let trimmedName = cName;
+      if (safeWidth(trimmedName, fsName) > maxRightWidth) {
+        while (trimmedName.length > 0 && safeWidth(trimmedName + '...', fsName) > maxRightWidth) {
+          trimmedName = trimmedName.slice(0, -1);
+        }
+        trimmedName += '...';
+      }
+      doc.text(trimmedName, rightX, logoY + 4, { align: 'right' });
+      infoY = logoY + 8;
+    }
+
+    doc.setFontSize(isEmbedded && isBookletLayout ? 6.4 : 7.5);
     doc.setFont(pdfFont, 'normal');
     doc.setTextColor(...cSlate);
-    let infoY = logoY + 8;
+    const infoLineStep = isEmbedded && isBookletLayout ? 3.0 : 3.5;
     if (s.customer.gstNo) { 
       doc.text(`GST: ${s.customer.gstNo}`, rightX, infoY, { align: 'right' }); 
-      infoY += 3.5; 
+      infoY += infoLineStep; 
     }
     const rawMobile = s.customer.mobile;
     const hasValidPhone = rawMobile && rawMobile.trim() !== '' && rawMobile.trim() !== '0000000000';
     if (hasValidPhone && rawMobile) { 
       doc.text(`Ph: ${rawMobile.trim()}`, rightX, infoY, { align: 'right' }); 
-      infoY += 3.5; 
+      infoY += infoLineStep; 
+    }
+
+    let dividerY = logoY + 15.5;
+    if (isEmbedded) {
+      const leftBottom = logoY + (isBookletLayout ? 9.5 : 10.5);
+      const metaY = Math.max(leftBottom, infoY - 0.5) + 1.5;
+      dividerY = metaY + 2.5;
+      // Store metaY on doc closure so metadata text is drawn after dynamic fitting selects final tx count
+      (doc as any).__embeddedMetaY = metaY;
+    } else {
+      doc.setFontSize(7);
+      doc.setFont(pdfFont, 'bold');
+      doc.setTextColor(...cNavy);
+      doc.text(`Statement Period: ${effectivePeriod.displayPeriod}`, titleX, logoY + 12.5);
     }
 
     // Navy divider line
@@ -451,7 +516,7 @@ export async function renderStatementToPdf(
     doc.setLineWidth(0.35);
     doc.line(margin, dividerY, pageW - margin, dividerY);
 
-    currentY = dividerY + 2.5;
+    currentY = dividerY + (isEmbedded ? 1.5 : 2.5);
 
   } else {
     // ═══════════════════════════════════════════════════════════════════════
@@ -648,112 +713,124 @@ export async function renderStatementToPdf(
     return pdfFmtBalance(balance);
   }
 
-  // ─── Build Table Row Data ─────────────────────────────────────────────────
-  const finalTableRows: any[] = [];
-  const monthHeaderRowIndices = new Set<number>();
-  const monthHeaderMovementMap = new Map<number, number>();
-
-  // Opening balance row
-  const openRow = isGroup ? [
-    '\u2014', '\u2014', '\u2014',
-    `Opening Balance${openingPres.isCredit ? ' (Advance/Credit)' : ''}`,
-    '\u2014', '\u2014', pdfFmtBalanceWithIndicator(openingBal),
-  ] : [
-    '\u2014', '\u2014',
-    `Opening Balance${openingPres.isCredit ? ' (Advance/Credit)' : ''}`,
-    '\u2014', '\u2014', pdfFmtBalanceWithIndicator(openingBal),
-  ];
-  finalTableRows.push(openRow);
-
-  let currentMonth    = '';
-
+  // ─── Build Table Row Data (Reusable Helper) ───────────────────────────────
   const getMonthStr = (dateStr: string) => {
     const d = new Date(dateStr);
     return d.toLocaleDateString('en-IN', { month: 'long', year: 'numeric' }).toUpperCase();
   };
 
-  // Precalculate monthly totals
-  const monthTotalsMap = new Map<string, { debit: number; credit: number; balance: number }>();
-  let runningBalForPrecalc = openingBal;
-  visibleTxs.forEach((tx: any) => {
-    const txMonth = getMonthStr(tx.date);
-    if (!monthTotalsMap.has(txMonth)) {
-      monthTotalsMap.set(txMonth, { debit: 0, credit: 0, balance: 0 });
-    }
-    const current = monthTotalsMap.get(txMonth)!;
-    if (tx.netEffect > 0) current.debit += Math.abs(tx.netEffect);
-    else if (tx.netEffect < 0) current.credit += Math.abs(tx.netEffect);
-    runningBalForPrecalc = tx.balanceAfter;
-  });
+  const buildTableRows = (
+    txList: Transaction[],
+    openBalVal: number,
+    truncatedFlag: boolean,
+    omittedFirstCount: number
+  ) => {
+    const finalTableRows: any[] = [];
+    const monthHeaderRowIndices = new Set<number>();
+    const monthHeaderMovementMap = new Map<number, number>();
+    const openPres = getOpeningBalancePresentation(openBalVal);
 
-  visibleTxs.forEach((tx: any, i: number) => {
-    const txMonth = getMonthStr(tx.date);
+    // Opening balance row
+    const openRow = isGroup ? [
+      '\u2014', '\u2014', '\u2014',
+      `Opening Balance${openPres.isCredit ? ' (Advance/Credit)' : ''}`,
+      '\u2014', '\u2014', pdfFmtBalanceWithIndicator(openBalVal),
+    ] : [
+      '\u2014', '\u2014',
+      `Opening Balance${openPres.isCredit ? ' (Advance/Credit)' : ''}`,
+      '\u2014', '\u2014', pdfFmtBalanceWithIndicator(openBalVal),
+    ];
+    finalTableRows.push(openRow);
 
-    // ── Month header row ───────────────────────────────────────────────────
-    if (currentMonth !== txMonth) {
-      currentMonth = txMonth;
-      const totals = monthTotalsMap.get(txMonth) || { debit: 0, credit: 0, balance: 0 };
-      const netMovement = calculateMonthlyNetMovement(totals.debit, totals.credit);
-      const netPresentation = getMonthlyNetMovementPresentation(netMovement, { minusChar: '-' });
-      const headerRowIdx = finalTableRows.length;
-      monthHeaderRowIndices.add(headerRowIdx);
-      monthHeaderMovementMap.set(headerRowIdx, netMovement);
-      finalTableRows.push(isGroup ? [
-        {
-          content: currentMonth,
-          colSpan: 3,
-          styles: {
-            fillColor:   [241, 245, 249],
-            textColor:   [26, 39, 102],
-            fontStyle:   'bold',
-            halign:      'left',
-            fontSize:    7,
-            cellPadding: { top: 1.3, bottom: 1.3, left: 3, right: 1 },
+    let currentMonth = '';
+
+    // Precalculate monthly totals
+    const monthTotalsMap = new Map<string, { debit: number; credit: number; balance: number }>();
+    txList.forEach((tx: any) => {
+      const txMonth = getMonthStr(tx.date);
+      if (!monthTotalsMap.has(txMonth)) {
+        monthTotalsMap.set(txMonth, { debit: 0, credit: 0, balance: 0 });
+      }
+      const current = monthTotalsMap.get(txMonth)!;
+      if (tx.netEffect > 0) current.debit += Math.abs(tx.netEffect);
+      else if (tx.netEffect < 0) current.credit += Math.abs(tx.netEffect);
+    });
+
+    txList.forEach((tx: any, i: number) => {
+      const txMonth = getMonthStr(tx.date);
+
+      // ── Month header row ───────────────────────────────────────────────────
+      if (currentMonth !== txMonth) {
+        currentMonth = txMonth;
+        const totals = monthTotalsMap.get(txMonth) || { debit: 0, credit: 0, balance: 0 };
+        const netMovement = calculateMonthlyNetMovement(totals.debit, totals.credit);
+        const netPresentation = getMonthlyNetMovementPresentation(netMovement, { minusChar: '-' });
+        const headerRowIdx = finalTableRows.length;
+        monthHeaderRowIndices.add(headerRowIdx);
+        monthHeaderMovementMap.set(headerRowIdx, netMovement);
+        const monthLabelText =
+          isEmbedded && truncatedFlag && omittedFirstCount > 0 && txMonth === getMonthStr(txList[0].date)
+            ? (isBookletLayout ? `${currentMonth} (Partial)` : `${currentMonth} \u00b7 Partial Month`)
+            : currentMonth;
+        const mPad = isEmbedded ? { top: 0.9, bottom: 0.9, left: 2, right: 0.8 } : { top: 1.3, bottom: 1.3, left: 3, right: 1 };
+        const mPadNum = isEmbedded ? { top: 0.9, bottom: 0.9 } : { top: 1.3, bottom: 1.3 };
+        const mFontSize = isEmbedded && isBookletLayout ? 5.8 : 7;
+        finalTableRows.push(isGroup ? [
+          {
+            content: monthLabelText,
+            colSpan: 3,
+            styles: {
+              fillColor:   [241, 245, 249],
+              textColor:   [26, 39, 102],
+              fontStyle:   'bold',
+              halign:      'left',
+              fontSize:    7,
+              cellPadding: { top: 1.3, bottom: 1.3, left: 3, right: 1 },
+            },
           },
-        },
-        {
-          content: 'Month Summary',
-          styles: {
-            fillColor:   [241, 245, 249],
-            textColor:   [100, 116, 139],
-            fontStyle:   'bold',
-            halign:      'left',
-            fontSize:    7,
-            cellPadding: { top: 1.3, bottom: 1.3, left: 1, right: 1 },
+          {
+            content: 'Month Summary',
+            styles: {
+              fillColor:   [241, 245, 249],
+              textColor:   [100, 116, 139],
+              fontStyle:   'bold',
+              halign:      'left',
+              fontSize:    7,
+              cellPadding: { top: 1.3, bottom: 1.3, left: 1, right: 1 },
+            },
           },
-        },
-        { content: totals.debit > 0 ? pdfFmt(totals.debit) : '\u2014', styles: { fontStyle: 'bold', textColor: [15, 23, 42], fillColor: [241, 245, 249], fontSize: 7, cellPadding: { top: 1.3, bottom: 1.3 } } },
-        { content: totals.credit > 0 ? pdfFmt(totals.credit) : '\u2014', styles: { fontStyle: 'bold', textColor: [15, 23, 42], fillColor: [241, 245, 249], fontSize: 7, cellPadding: { top: 1.3, bottom: 1.3 } } },
-        { content: netPresentation.text, styles: { fontStyle: 'bold', fillColor: [241, 245, 249], fontSize: 7, cellPadding: { top: 1.3, bottom: 1.3 } } },
-      ] : [
-        {
-          content: currentMonth,
-          colSpan: 2,
-          styles: {
-            fillColor:   [241, 245, 249],
-            textColor:   [26, 39, 102],
-            fontStyle:   'bold',
-            halign:      'left',
-            fontSize:    7,
-            cellPadding: { top: 1.3, bottom: 1.3, left: 3, right: 1 },
+          { content: totals.debit > 0 ? pdfFmt(totals.debit) : '\u2014', styles: { fontStyle: 'bold', textColor: [15, 23, 42], fillColor: [241, 245, 249], fontSize: 7, cellPadding: { top: 1.3, bottom: 1.3 } } },
+          { content: totals.credit > 0 ? pdfFmt(totals.credit) : '\u2014', styles: { fontStyle: 'bold', textColor: [15, 23, 42], fillColor: [241, 245, 249], fontSize: 7, cellPadding: { top: 1.3, bottom: 1.3 } } },
+          { content: netPresentation.text, styles: { fontStyle: 'bold', fillColor: [241, 245, 249], fontSize: 7, cellPadding: { top: 1.3, bottom: 1.3 } } },
+        ] : [
+          {
+            content: monthLabelText,
+            colSpan: 2,
+            styles: {
+              fillColor:   [241, 245, 249],
+              textColor:   [26, 39, 102],
+              fontStyle:   'bold',
+              halign:      'left',
+              fontSize:    mFontSize,
+              cellPadding: mPad,
+            },
           },
-        },
-        {
-          content: 'Month Summary',
-          styles: {
-            fillColor:   [241, 245, 249],
-            textColor:   [100, 116, 139],
-            fontStyle:   'bold',
-            halign:      'left',
-            fontSize:    7,
-            cellPadding: { top: 1.3, bottom: 1.3, left: 1, right: 1 },
+          {
+            content: 'Month Summary',
+            styles: {
+              fillColor:   [241, 245, 249],
+              textColor:   [100, 116, 139],
+              fontStyle:   'bold',
+              halign:      'left',
+              fontSize:    mFontSize,
+              cellPadding: mPad,
+            },
           },
-        },
-        { content: totals.debit > 0 ? pdfFmt(totals.debit) : '\u2014', styles: { fontStyle: 'bold', textColor: [15, 23, 42], fillColor: [241, 245, 249], fontSize: 7, cellPadding: { top: 1.3, bottom: 1.3 } } },
-        { content: totals.credit > 0 ? pdfFmt(totals.credit) : '\u2014', styles: { fontStyle: 'bold', textColor: [15, 23, 42], fillColor: [241, 245, 249], fontSize: 7, cellPadding: { top: 1.3, bottom: 1.3 } } },
-        { content: netPresentation.text, styles: { fontStyle: 'bold', fillColor: [241, 245, 249], fontSize: 7, cellPadding: { top: 1.3, bottom: 1.3 } } },
-      ]);
-    }
+          { content: totals.debit > 0 ? pdfFmt(totals.debit) : '\u2014', styles: { fontStyle: 'bold', textColor: [15, 23, 42], fillColor: [241, 245, 249], fontSize: mFontSize, cellPadding: mPadNum } },
+          { content: totals.credit > 0 ? pdfFmt(totals.credit) : '\u2014', styles: { fontStyle: 'bold', textColor: [15, 23, 42], fillColor: [241, 245, 249], fontSize: mFontSize, cellPadding: mPadNum } },
+          { content: netPresentation.text, styles: { fontStyle: 'bold', fillColor: [241, 245, 249], fontSize: mFontSize, cellPadding: mPadNum } },
+        ]);
+      }
 
     // ── Transaction type label ─────────────────────────────────────────────
     const typeLabel =
@@ -858,7 +935,14 @@ export async function renderStatementToPdf(
         pdfFmtBalanceWithIndicator(tx.balanceAfter),
       ]);
     }
-  });
+    });
+    return { finalTableRows, monthHeaderRowIndices, monthHeaderMovementMap };
+  };
+
+  const initialRowsResult = buildTableRows(visibleTxs, openingBal, isTruncated, omittedInFirstMonth);
+  let finalTableRows = initialRowsResult.finalTableRows;
+  let monthHeaderRowIndices = initialRowsResult.monthHeaderRowIndices;
+  let monthHeaderMovementMap = initialRowsResult.monthHeaderMovementMap;
 
   // ─── Header / Footer Helpers (Single Source of Truth) ───────────────────
   const renderedPages = new Set<number>();
@@ -901,7 +985,14 @@ export async function renderStatementToPdf(
     targetDoc.setFont(pdfFont, 'bold');
     targetDoc.setFontSize(6.5);
     targetDoc.setTextColor(...cNavy);
-    targetDoc.text(`Statement Period: ${effectivePeriod.displayPeriod}`, rightX, contLogoY + 6.8, { align: 'right' });
+    targetDoc.text(
+      isEmbedded && isTruncated
+        ? `Displayed: ${displayedPeriodStr}`
+        : `Statement Period: ${effectivePeriod.displayPeriod}`,
+      rightX,
+      contLogoY + 6.8,
+      { align: 'right' }
+    );
 
     targetDoc.setDrawColor(...cNavy);
     targetDoc.setLineWidth(0.3);
@@ -938,19 +1029,20 @@ export async function renderStatementToPdf(
     const footerLine1 = `Generated By: ${creatorName}   \u00b7   Generated At: ${generatedAt} IST`;
     const footerLine2 = 'Confidential \u2014 Kamna Traders B2B   \u00b7   Authorised Signatory: ________________________';
 
-    let textY = footerY + 4.5;
+    let textY = footerY + (isEmbedded ? 3.5 : 4.5);
+    const footerStep = isEmbedded ? 3.0 : 3.5;
     for (const line of targetDoc.splitTextToSize(footerLine1, maxFooterTextW) as string[]) {
       targetDoc.text(line, margin, textY);
-      textY += 3.5;
+      textY += footerStep;
     }
     for (const line of targetDoc.splitTextToSize(footerLine2, maxFooterTextW) as string[]) {
       targetDoc.text(line, margin, textY);
-      textY += 3.5;
+      textY += footerStep;
     }
     if (isTruncated && options.isBatchRecovery) {
-      targetDoc.setFontSize(5.8);
+      targetDoc.setFontSize(isEmbedded ? 5.4 : 5.8);
       targetDoc.text(
-        'Showing latest 30 transactions. Full statement available in Customer Statement module.',
+        `Showing latest ${visibleTxs.length} transactions. Full statement available in Customer Statement module.`,
         margin,
         textY
       );
@@ -967,6 +1059,13 @@ export async function renderStatementToPdf(
     4: { halign: 'right', cellWidth: 26, fontSize: 6.5, overflow: 'visible' },
     5: { halign: 'right', cellWidth: 26, fontSize: 6.5, overflow: 'visible' },
     6: { halign: 'right', cellWidth: 34, fontSize: 6.5, overflow: 'visible' },
+  } : isBookletLayout ? {
+    0: { cellWidth: 13.5, overflow: 'visible', fontSize: 5.7 },
+    1: { cellWidth: 15.5, overflow: 'linebreak', fontSize: 5.7 },
+    2: { cellWidth: Math.max(30, colW - 89), overflow: 'ellipsize', fontSize: 5.7 },
+    3: { halign: 'right', cellWidth: 19, fontSize: 5.7, overflow: 'visible' },
+    4: { halign: 'right', cellWidth: 19, fontSize: 5.7, overflow: 'visible' },
+    5: { halign: 'right', cellWidth: 22, fontSize: 5.7, overflow: 'visible' },
   } : {
     0: { cellWidth: 16, overflow: 'visible' },
     1: { cellWidth: 20, overflow: 'linebreak' },
@@ -977,7 +1076,7 @@ export async function renderStatementToPdf(
   };
 
   const baseTableConfig = {
-    startY: currentY + 3,
+    startY: currentY + (isEmbedded ? 1.5 : 3),
     head:   tableHead,
     body:   finalTableRows,
     theme:  'plain',
@@ -987,15 +1086,15 @@ export async function renderStatementToPdf(
       fillColor:   [255, 255, 255],
       textColor:   cDark,
       fontStyle:   'normal',
-      fontSize:    7,
-      cellPadding: { top: 1.5, bottom: 1.8, left: 1.0, right: 1.0 },
+      fontSize:    isBookletLayout ? 6.0 : 7,
+      cellPadding: isBookletLayout ? { top: 0.9, bottom: 1.0, left: 0.5, right: 0.5 } : { top: 1.5, bottom: 1.8, left: 1.0, right: 1.0 },
       lineWidth:   { bottom: 0.4 },
       lineColor:   [15, 23, 42],
     },
-    bodyStyles: { fontSize: 6.5, textColor: [51, 65, 85], font: pdfFont },
+    bodyStyles: { fontSize: isBookletLayout ? 5.6 : 6.5, textColor: [51, 65, 85], font: pdfFont },
     columnStyles: baseColumnStyles,
     styles: {
-      cellPadding: { top: 1.2, bottom: 1.2, left: 1.0, right: 1.0 },
+      cellPadding: isBookletLayout ? { top: 0.75, bottom: 0.75, left: 0.5, right: 0.5 } : { top: 1.0, bottom: 1.0, left: 0.9, right: 0.9 },
       font:        pdfFont,
       lineWidth:   0,
       lineColor:   [226, 232, 240],
@@ -1003,11 +1102,256 @@ export async function renderStatementToPdf(
     margin: { top: contContentY, left: margin, right: margin, bottom: marginBottom },
   };
 
-  if (monthHeaderRowIndices.size > 0 && typeof doc?.constructor === 'function') {
+  // ─── Embedded 65:35 Chart & Summary Geometry ──────────────────────────────
+  const columnGap = isEmbedded && isBookletLayout ? 4 : 6;
+  const chartW    = Math.floor((colW - columnGap) * 0.65);
+  const summaryW  = colW - columnGap - chartW;
+  const summaryTopGap = isEmbedded ? (isBookletLayout ? 3.5 : 4.5) : 6;
+  const minPlotH  = isEmbedded ? (isBookletLayout ? 20 : 25) : 35.0;
+  const maxPlotH  = isEmbedded ? (isBookletLayout ? 30 : 38) : 35.0;
+  let adaptivePlotH = isEmbedded ? minPlotH : 35.0;
+
+  const closingBal = Math.abs(s.closingBalance) < 0.005 ? 0 : Math.round(s.closingBalance * 100) / 100;
+  const closingLabel = isEmbedded
+    ? (closingBal > 0
+        ? 'Amount Due'
+        : closingBal < 0
+          ? 'Advance Balance'
+          : 'Settled Balance')
+    : (closingBal > 0
+        ? 'Closing Balance / Amount Due'
+        : closingBal < 0
+          ? 'Closing Balance / Advance Balance'
+          : 'Closing Balance / Settled');
+
+  const computeSummaryMetrics = (openBalVal: number, debitVal: number, creditVal: number) => {
+    const netMov = calculateMonthlyNetMovement(debitVal, creditVal);
+    const netPres = getMonthlyNetMovementPresentation(netMov, { minusChar: '-' });
+    const openLbl = openBalVal < 0
+      ? 'Opening Balance (Advance)'
+      : openBalVal > 0
+        ? 'Opening Balance (Receivable)'
+        : 'Opening Balance';
+    const rows: Array<{ label: string; value: string; color: [number, number, number] }> = [
+      { label: openLbl, value: pdfFmtBalance(openBalVal), color: openBalVal < 0 ? cGreen : openBalVal > 0 ? cRed : cSlate },
+      { label: 'Total Debit', value: pdfFmt(debitVal), color: cDark },
+      { label: 'Total Credit', value: pdfFmt(creditVal), color: cDark },
+      { label: 'Net Movement', value: netPres.text, color: netPres.tone === 'positive' ? cRed : netPres.tone === 'negative' ? cGreen : cSlate },
+    ];
+    const lblFontSize = isEmbedded && isBookletLayout ? 5.8 : 6.8;
+    const clsFontSize = isEmbedded && isBookletLayout ? 6.5 : 7.5;
+    const valReserve = isEmbedded && isBookletLayout ? 23 : 29;
+    const maxLabelW = Math.max(16, summaryW - valReserve);
+    doc.setFont(pdfFont, 'normal');
+    doc.setFontSize(lblFontSize);
+    const wrappedRows = rows.map((row) => ({
+      ...row,
+      lines: doc.splitTextToSize(row.label, maxLabelW) as string[],
+    }));
+    doc.setFont(pdfFont, 'bold');
+    doc.setFontSize(clsFontSize);
+    const wrappedClosingLines = doc.splitTextToSize(closingLabel, Math.max(16, summaryW - valReserve)) as string[];
+
+    const summaryTitleH    = isEmbedded && isBookletLayout ? 4.2 : 4.8;
+    const summarySubtitleH = isEmbedded && isBookletLayout ? 3.8 : 4.2;
+    const summaryRowLineH  = isEmbedded && isBookletLayout ? 2.9 : 3.4;
+    const summaryRowPad    = isEmbedded && isBookletLayout ? 2.0 : 2.6;
+    const summaryRowsTotalH = wrappedRows.reduce(
+      (sum, r) => sum + Math.max(1, r.lines.length) * summaryRowLineH + summaryRowPad,
+      0
+    );
+    const summaryDividerGap = isEmbedded && isBookletLayout ? 2.2 : 3.0;
+    const summaryClosingH = Math.max(1, wrappedClosingLines.length) * (isEmbedded && isBookletLayout ? 3.2 : 3.8) + 2.5;
+    const summaryBlockH =
+      summaryTitleH +
+      summarySubtitleH +
+      summaryRowsTotalH +
+      summaryDividerGap +
+      summaryClosingH;
+
+    return {
+      netMov,
+      wrappedRows,
+      wrappedClosingLines,
+      summaryBlockH,
+      summaryRowLineH,
+      summaryRowPad,
+      summaryDividerGap,
+      lblFontSize,
+      clsFontSize,
+    };
+  };
+
+  let layoutDiagnostics: CustomerLayoutDiagnostics | undefined;
+
+  // ─── Dynamic Single-Page Transaction Fitting (Embedded Recovery Report) ─
+  if (isEmbedded && !isGroup && singlePagePerCustomer && typeof doc?.constructor === 'function') {
+    const JsPdfCtor = doc.constructor;
+    const probeFormat = isBookletLayout ? 'a5' : 'a4';
+    const minChartH = measureTrendChartDimensions({ plotHeight: minPlotH }).totalHeight;
+    let fittingIterations = 0;
+    let bestCandidate: {
+      txs: Transaction[];
+      openBal: number;
+      truncated: boolean;
+      periodStr: string;
+      omittedFirst: number;
+      debit: number;
+      credit: number;
+      netMov: number;
+      rows: any[];
+      headerIndices: Set<number>;
+      movementMap: Map<number, number>;
+      summaryBlockH: number;
+      probeFinalY: number;
+    } | null = null;
+
+    const maxCand = Math.min(txLimit, totalTxCount);
+    for (let k = maxCand; k >= 0; k--) {
+      fittingIterations += 1;
+      const candTxs = k > 0 ? allUnfilteredTxs.slice(-k) : [];
+      const candTruncated = totalTxCount > k;
+      const candOpenBal =
+        k === 0
+          ? s.closingBalance
+          : candTruncated
+            ? (candTxs[0].balanceAfter - candTxs[0].netEffect)
+            : s.openingBalance;
+
+      const fIso = candTxs.length > 0 ? extractIsoDatePart(candTxs[0].date || candTxs[0].datetime) : null;
+      const lIso = candTxs.length > 0 ? extractIsoDatePart(candTxs[candTxs.length - 1].date || candTxs[candTxs.length - 1].datetime) : null;
+      const candPeriodStr =
+        fIso && lIso
+          ? `${formatDisplayDateIST(fIso)} \u2013 ${formatDisplayDateIST(lIso)}`
+          : effectivePeriod.displayPeriod;
+
+      const fMonthKey = fIso ? fIso.slice(0, 7) : '';
+      const candOmittedFirst =
+        candTruncated && fMonthKey
+          ? allUnfilteredTxs
+              .slice(0, Math.max(0, totalTxCount - k))
+              .filter((t) => extractIsoDatePart(t.date || t.datetime)?.slice(0, 7) === fMonthKey)
+              .length
+          : 0;
+
+      const candDebit = candTxs.filter(t => Number(t.netEffect) > 0).reduce((a, t) => a + Math.abs(Number(t.netEffect)), 0);
+      const candCredit = candTxs.filter(t => Number(t.netEffect) < 0).reduce((a, t) => a + Math.abs(Number(t.netEffect)), 0);
+      const candBuilt = buildTableRows(candTxs, candOpenBal, candTruncated, candOmittedFirst);
+      const candSummary = computeSummaryMetrics(candOpenBal, candDebit, candCredit);
+
+      const probeDoc = new jsPDF('p', 'mm', probeFormat);
+      if (pdfFont === 'NotoSans' && fontRegular && fontBold) {
+        try {
+          probeDoc.addFileToVFS('NotoSans-Regular.ttf', fontRegular);
+          probeDoc.addFont('NotoSans-Regular.ttf', 'NotoSans', 'normal');
+          probeDoc.addFileToVFS('NotoSans-Bold.ttf', fontBold);
+          probeDoc.addFont('NotoSans-Bold.ttf', 'NotoSans', 'bold');
+        } catch {
+          // Non-fatal
+        }
+      }
+
+      autoTable(probeDoc, {
+        ...baseTableConfig,
+        body: candBuilt.finalTableRows,
+        willDrawCell: (data: any) => {
+          if (data.section === 'body' && data.column.index === 2 && data.cell.raw?._primary) {
+            data.cell.text = [];
+          }
+        },
+      });
+
+      const probeFinalY = (probeDoc as any).lastAutoTable?.finalY ?? (currentY + 10);
+      const probePages = probeDoc.getNumberOfPages();
+      const minCombinedH = Math.max(minChartH, candSummary.summaryBlockH);
+
+      if (probePages === 1 && probeFinalY + summaryTopGap + minCombinedH <= contentEndY) {
+        bestCandidate = {
+          txs: candTxs,
+          openBal: candOpenBal,
+          truncated: candTruncated,
+          periodStr: candPeriodStr,
+          omittedFirst: candOmittedFirst,
+          debit: candDebit,
+          credit: candCredit,
+          netMov: candSummary.netMov,
+          rows: candBuilt.finalTableRows,
+          headerIndices: candBuilt.monthHeaderRowIndices,
+          movementMap: candBuilt.monthHeaderMovementMap,
+          summaryBlockH: candSummary.summaryBlockH,
+          probeFinalY,
+        };
+        break;
+      }
+    }
+
+    if (!bestCandidate) {
+      throw new Error(
+        `Single-page layout constraint failed for ${s.customer.contactName} (${isBookletLayout ? 'Booklet A5' : 'Singlet A4'}).`
+      );
+    }
+
+    visibleTxs = bestCandidate.txs;
+    openingBal = bestCandidate.openBal;
+    isTruncated = bestCandidate.truncated;
+    displayedPeriodStr = bestCandidate.periodStr;
+    omittedInFirstMonth = bestCandidate.omittedFirst;
+    totalDebit = bestCandidate.debit;
+    totalCredit = bestCandidate.credit;
+    statementNetMovement = bestCandidate.netMov;
+    finalTableRows = bestCandidate.rows;
+    monthHeaderRowIndices = bestCandidate.headerIndices;
+    monthHeaderMovementMap = bestCandidate.movementMap;
+    baseTableConfig.body = finalTableRows;
+
+    const minCombinedH = Math.max(minChartH, bestCandidate.summaryBlockH);
+    const remainingAfterMin = Math.max(0, contentEndY - (bestCandidate.probeFinalY + summaryTopGap) - minCombinedH);
+    adaptivePlotH = Math.min(maxPlotH, Math.max(minPlotH, Math.round((minPlotH + remainingAfterMin * 0.55) * 10) / 10));
+
+    const finalChartH = measureTrendChartDimensions({ plotHeight: adaptivePlotH }).totalHeight;
+    const finalCombinedH = Math.max(finalChartH, bestCandidate.summaryBlockH);
+    const renderedTotalH = bestCandidate.probeFinalY + summaryTopGap + finalCombinedH;
+
+    // Draw deferred header metadata with exact fitted transaction count
+    const metaY = (doc as any).__embeddedMetaY ?? (currentY - 4);
+    doc.setFontSize(isBookletLayout ? 5.8 : 7);
+    doc.setFont(pdfFont, 'bold');
+    doc.setTextColor(...cNavy);
+    if (isTruncated) {
+      doc.text(
+        `Transaction History: Latest ${visibleTxs.length} of ${totalTxCount} Transactions  \u00b7  Displayed: ${displayedPeriodStr}`,
+        margin,
+        metaY
+      );
+    } else {
+      doc.text(`Statement Period: ${effectivePeriod.displayPeriod}`, margin, metaY);
+    }
+
+    layoutDiagnostics = {
+      customerName: s.customer.contactName || 'Customer',
+      format: isBookletLayout ? 'booklet' : 'singlet',
+      logicalPageWidthMm: pageW,
+      logicalPageHeightMm: pageH,
+      availableTransactions: totalTxCount,
+      maxPermittedTransactions: txLimit,
+      displayedTransactions: visibleTxs.length,
+      headerHeightMm: Math.round(currentY * 10) / 10,
+      tableHeightMm: Math.round((bestCandidate.probeFinalY - currentY) * 10) / 10,
+      chartHeightMm: Math.round(finalChartH * 10) / 10,
+      summaryHeightMm: Math.round(bestCandidate.summaryBlockH * 10) / 10,
+      combinedBlockHeightMm: Math.round(finalCombinedH * 10) / 10,
+      footerReservationMm: Math.round((pageH - contentEndY) * 10) / 10,
+      usablePageHeightMm: Math.round((contentEndY - currentY) * 10) / 10,
+      totalRenderedHeightMm: Math.round(renderedTotalH * 10) / 10,
+      remainingSpaceMm: Math.round(Math.max(0, contentEndY - renderedTotalH) * 10) / 10,
+      fittingIterations,
+      logicalPagesGenerated: 1,
+    };
+  } else if (monthHeaderRowIndices.size > 0 && typeof doc?.constructor === 'function') {
     try {
       const JsPdfCtor = doc.constructor;
       const orientation = isGroup ? 'landscape' : 'portrait';
-      const probeDoc = new JsPdfCtor({ orientation, unit: 'mm', format: 'a4' });
+      const probeDoc = new JsPdfCtor({ orientation, unit: 'mm', format: isBookletLayout ? 'a5' : 'a4' });
       const rowPageMap = new Map<number, number>();
       autoTable(probeDoc, {
         ...baseTableConfig,
@@ -1052,7 +1396,8 @@ export async function renderStatementToPdf(
 
     // ── didDrawPage ──────────────────────────────────────────────────────
     didDrawPage: (data: any) => {
-      if (data.pageNumber > 1) {
+      const relativePage = isEmbedded ? (data.pageNumber - startPage + 1) : data.pageNumber;
+      if (relativePage > 1) {
         drawContinuationHeader(doc);
       }
       drawPageFooter(doc, data.pageNumber);
@@ -1218,100 +1563,27 @@ export async function renderStatementToPdf(
   },
   });
 
-  // ─── Statement Financial Summary (Non-Breakable Block) ──────────────────
-  const closingBal    = Math.abs(s.closingBalance) < 0.005 ? 0 : Math.round(s.closingBalance * 100) / 100;
-  const finalTableY   = doc.lastAutoTable?.finalY ?? currentY + 3;
+  // ─── Statement Financial Summary (Non-Breakable 65:35 Block) ───────────
+  const finalTableY = doc.lastAutoTable?.finalY ?? currentY + 3;
+  const summaryMetrics = computeSummaryMetrics(openingBal, totalDebit, totalCredit);
 
-  const netPres       = getMonthlyNetMovementPresentation(statementNetMovement, { minusChar: '-' });
-  const openLabel     = openingBal < 0
-    ? 'Opening Balance (Advance)'
-    : openingBal > 0
-      ? 'Opening Balance (Receivable)'
-      : 'Opening Balance';
-  const closingLabel  = closingBal > 0
-    ? 'Closing Balance / Amount Due'
-    : closingBal < 0
-      ? 'Closing Balance / Advance Balance'
-      : 'Closing Balance / Settled';
-
-  const summaryRows: Array<{
-    label: string;
-    value: string;
-    color: [number, number, number];
-  }> = [
-    {
-      label: openLabel,
-      value: pdfFmtBalance(openingBal),
-      color: openingBal < 0 ? cGreen : openingBal > 0 ? cRed : cSlate,
-    },
-    {
-      label: 'Total Debit',
-      value: pdfFmt(totalDebit),
-      color: cDark,
-    },
-    {
-      label: 'Total Credit',
-      value: pdfFmt(totalCredit),
-      color: cDark,
-    },
-    {
-      label: 'Net Movement',
-      value: netPres.text,
-      color: netPres.tone === 'positive' ? cRed : netPres.tone === 'negative' ? cGreen : cSlate,
-    },
-  ];
-
-  // Two-column width distribution: 65% Chart / 35% Statement Summary
-  const columnGap = 6;
-  const chartW    = Math.floor((colW - columnGap) * 0.65);
-  const summaryW  = colW - columnGap - chartW;
-  const maxLabelW = Math.max(24, summaryW - 29); // reserve ~27mm for right-aligned ₹ amount + padding
-
-  // Pre-wrap summary labels to measure exact rendered height
-  doc.setFont(pdfFont, 'normal');
-  doc.setFontSize(6.8);
-  const wrappedSummaryRows = summaryRows.map((row) => ({
-    ...row,
-    lines: doc.splitTextToSize(row.label, maxLabelW) as string[],
-  }));
-
-  doc.setFont(pdfFont, 'bold');
-  doc.setFontSize(7.5);
-  const wrappedClosingLines = doc.splitTextToSize(closingLabel, Math.max(24, summaryW - 31)) as string[];
-
-  // Measure actual rendered height of the Statement Summary & Monthly Trend Chart block
-  const summaryTopGap      = 6;
-  const summaryTitleH      = 4.8;
-  const summarySubtitleH   = 4.2;
-  const summaryRowLineH    = 3.4;
-  const summaryRowPad      = 2.6;
-  const summaryRowsTotalH  = wrappedSummaryRows.reduce(
-    (sum, r) => sum + Math.max(1, r.lines.length) * summaryRowLineH + summaryRowPad,
-    0
+  const fullChartTxs = (options.fullTransactions || allUnfilteredTxs).filter(
+    (t) => !isNettingTransaction(t)
   );
-  const summaryDividerGap  = 3.0;
-  const summaryClosingH    = Math.max(1, wrappedClosingLines.length) * 3.8 + 3.0;
-  const summaryBlockH      =
-    summaryTitleH +
-    summarySubtitleH +
-    summaryRowsTotalH +
-    summaryDividerGap +
-    summaryClosingH;
-
-  const fullChartTxs = (options.fullTransactions || s.transactions || []);
   const chartDataset = buildRollingFiveMonthChartData({
     fullOpeningBalance: options.fullOpeningBalance ?? s.openingBalance,
     fullStatementStartDate: options.fullStatementStartDate ?? (s as any).statementStartDate,
     fullTransactions: fullChartTxs,
-    isTruncated,
+    isTruncated: isEmbedded ? false : isTruncated,
     asOfDate: options.chartAsOfDate,
+    includeLeadingInactiveMonths: showAllFiveMonths,
   });
 
-  const chartDims = measureTrendChartDimensions();
-  const combinedBlockH = Math.max(chartDims.totalHeight, summaryBlockH);
+  const chartDims = measureTrendChartDimensions({ plotHeight: adaptivePlotH });
+  const combinedBlockH = Math.max(chartDims.totalHeight, summaryMetrics.summaryBlockH);
 
   let summaryStartY = finalTableY + summaryTopGap;
-  if (summaryStartY + combinedBlockH > contentEndY) {
+  if (!singlePagePerCustomer && summaryStartY + combinedBlockH > contentEndY) {
     doc.addPage();
     const newPageNum = doc.internal.getNumberOfPages();
     drawContinuationHeader(doc);
@@ -1321,8 +1593,9 @@ export async function renderStatementToPdf(
 
   const chartX    = margin;
   const summaryX  = margin + chartW + columnGap;
-  const valX      = pageW - margin - 1.5;
-  const lblX      = summaryX + 1.5;
+  const summaryTopY = summaryStartY;
+  const valX      = pageW - margin - 1.0;
+  const lblX      = summaryX + (isEmbedded && isBookletLayout ? 1.0 : 1.5);
 
   // Left 65%: Rolling 5-Month Adaptive Financial Trend Chart
   renderMonthlyTrendChart(doc, {
@@ -1334,67 +1607,92 @@ export async function renderStatementToPdf(
     subtitle: chartDataset.period.subtitle,
     unavailableReason: chartDataset.status === 'unavailable' ? chartDataset.reason : undefined,
     hasTransactions: chartDataset.hasTransactions,
+    plotHeight: adaptivePlotH,
   });
 
   // Right 35%: Statement Summary (independent selected period)
   doc.setDrawColor(...cNavy);
   doc.setLineWidth(0.4);
-  doc.line(summaryX, summaryStartY, pageW - margin, summaryStartY);
+  doc.line(summaryX, summaryTopY, pageW - margin, summaryTopY);
 
-  let sy = summaryStartY + 4.2;
+  let sy = summaryTopY + (isEmbedded && isBookletLayout ? 3.6 : 4.2);
   doc.setFont(pdfFont, 'bold');
-  doc.setFontSize(8.0);
+  doc.setFontSize(isEmbedded && isBookletLayout ? 7.0 : 8.0);
   doc.setTextColor(...cNavy);
   doc.text('STATEMENT SUMMARY', lblX, sy);
 
-  sy += 3.4;
+  sy += isEmbedded && isBookletLayout ? 2.9 : 3.4;
   doc.setFont(pdfFont, 'normal');
-  doc.setFontSize(6.2);
+  doc.setFontSize(isEmbedded && isBookletLayout ? 5.4 : 6.2);
   doc.setTextColor(...cSlate);
-  doc.text(effectivePeriod.displayPeriod, lblX, sy);
-  sy += 4.2;
+  doc.text(
+    isEmbedded && isTruncated
+      ? (isBookletLayout
+          ? `Latest ${visibleTxs.length} Txs (${displayedPeriodStr})`
+          : `Summary of Latest ${visibleTxs.length} Transactions (${displayedPeriodStr})`)
+      : effectivePeriod.displayPeriod,
+    lblX,
+    sy
+  );
+  sy += isEmbedded && isBookletLayout ? 3.4 : 4.2;
 
-  for (const row of wrappedSummaryRows) {
+  for (const row of summaryMetrics.wrappedRows) {
     doc.setFont(pdfFont, 'normal');
-    doc.setFontSize(6.8);
+    doc.setFontSize(summaryMetrics.lblFontSize);
     doc.setTextColor(...cSlate);
     row.lines.forEach((line: string, lineIdx: number) => {
-      doc.text(line, lblX, sy + lineIdx * summaryRowLineH);
+      doc.text(line, lblX, sy + lineIdx * summaryMetrics.summaryRowLineH);
     });
 
     doc.setFont(pdfFont, 'bold');
-    doc.setFontSize(7.2);
+    doc.setFontSize(isEmbedded && isBookletLayout ? 6.2 : 7.2);
     doc.setTextColor(...row.color);
     doc.text(row.value, valX, sy, { align: 'right' });
 
-    sy += Math.max(1, row.lines.length) * summaryRowLineH + summaryRowPad;
+    sy += Math.max(1, row.lines.length) * summaryMetrics.summaryRowLineH + summaryMetrics.summaryRowPad;
   }
 
   // Subtle separator before Closing Balance
   doc.setDrawColor(203, 213, 225);
   doc.setLineWidth(0.25);
   doc.line(summaryX, sy, pageW - margin, sy);
-  sy += summaryDividerGap + 1.5;
+  sy += summaryMetrics.summaryDividerGap + 1.2;
 
   // Prominent Closing Balance / Amount Due row
   const closingColor: [number, number, number] =
     closingBal > 0 ? cRed : closingBal < 0 ? cGreen : cSlate;
 
   doc.setFont(pdfFont, 'bold');
-  doc.setFontSize(7.5);
+  doc.setFontSize(summaryMetrics.clsFontSize);
   doc.setTextColor(...cDark);
-  wrappedClosingLines.forEach((line: string, lineIdx: number) => {
-    doc.text(line, lblX, sy + lineIdx * 3.8);
+  summaryMetrics.wrappedClosingLines.forEach((line: string, lineIdx: number) => {
+    doc.text(line, lblX, sy + lineIdx * (isEmbedded && isBookletLayout ? 3.2 : 3.8));
   });
 
   doc.setFont(pdfFont, 'bold');
-  doc.setFontSize(9.0);
+  doc.setFontSize(isEmbedded && isBookletLayout ? 7.6 : 9.0);
   doc.setTextColor(...closingColor);
   doc.text(pdfFmtBalance(closingBal), valX, sy, { align: 'right' });
 
   // ─── Global Page Numbering & Safety Pass ─────────────────────────────────
-  const totalPages = doc.internal.getNumberOfPages();
-  for (let i = 1; i <= totalPages; i++) {
+  const endPage: number = doc.internal.getNumberOfPages();
+  if (isEmbedded) {
+    for (let i = startPage; i <= endPage; i++) {
+      doc.setPage(i);
+      if (i > startPage && !renderedPages.has(i)) {
+        drawContinuationHeader(doc);
+      }
+      if (!renderedPages.has(i)) {
+        drawPageFooter(doc, i);
+      }
+    }
+    if (layoutDiagnostics) {
+      layoutDiagnostics.logicalPagesGenerated = endPage - startPage + 1;
+    }
+    return { startPage, endPage, diagnostics: layoutDiagnostics };
+  }
+
+  for (let i = 1; i <= endPage; i++) {
     doc.setPage(i);
     if (i > 1 && !renderedPages.has(i)) {
       drawContinuationHeader(doc);
@@ -1405,6 +1703,7 @@ export async function renderStatementToPdf(
     doc.setFont(pdfFont, 'normal');
     doc.setFontSize(6.5);
     doc.setTextColor(...cSlate);
-    doc.text(`Page ${i} of ${totalPages}`, pageW - margin, pageH - margin - 2, { align: 'right' });
+    doc.text(`Page ${i} of ${endPage}`, pageW - margin, pageH - margin - 2, { align: 'right' });
   }
+  return { startPage, endPage, diagnostics: layoutDiagnostics };
 }

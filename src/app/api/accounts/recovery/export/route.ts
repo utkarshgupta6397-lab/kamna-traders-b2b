@@ -228,7 +228,7 @@ export async function GET(request: Request) {
 
       const isAdvance = balanceMetrics.isAdvance;
       const netPayableBalance = balanceMetrics.netPayableBalance;
-      const totalOutstanding = isAdvance ? 0 : invoicePendingSum;
+      const totalOutstanding = balanceMetrics.netOutstanding;
 
       const overdueInvoices = c.invoices.filter((i) => i.isOverdue);
       const rawOverdueAmount = overdueInvoices.reduce((sum, i) => sum + i.amountPending, 0);

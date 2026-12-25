@@ -387,9 +387,10 @@ export async function GET(request: Request) {
       const netPayableBalance = balanceMetrics.netPayableBalance;
 
       // Authoritative Total Outstanding:
-      // In the Recovery Queue, Total Outstanding is the authoritative sum of active recovery invoices.
-      // If customer has a net advance credit balance (closing balance < 0), net receivable is 0.
-      const totalOutstanding = isAdvance ? 0 : invoicePendingSum;
+      // Use the customer's authoritative net receivable balance (MAX(Net Balance, 0))
+      // from Customer Statement / Customer.netOutstandingBalance, falling back to
+      // active recovery invoice pending sum only when no authoritative balance exists.
+      const totalOutstanding = balanceMetrics.netOutstanding;
 
       // Overdue invoices calculation:
       // If customer has net credit balance (advance), net receivable is 0

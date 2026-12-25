@@ -1616,6 +1616,57 @@ async function runTests() {
     failed++;
   }
 
+  // ─── Test 27: Customer Total Outstanding Decoupled from Recovery Task Subset ───
+  console.log('\n--- 27. Customer Total Outstanding Uses Authoritative Net Receivable ---');
+  try {
+    const fs = require('fs');
+    const path = require('path');
+    const queueApiCode = fs.readFileSync(
+      path.join(process.cwd(), 'src/app/api/accounts/recovery/queue/route.ts'),
+      'utf8'
+    );
+    const exportApiCode = fs.readFileSync(
+      path.join(process.cwd(), 'src/app/api/accounts/recovery/export/route.ts'),
+      'utf8'
+    );
+
+    assert(
+      queueApiCode.includes('const totalOutstanding = balanceMetrics.netOutstanding;'),
+      'Queue API uses balanceMetrics.netOutstanding for customer Total Outstanding'
+    );
+    assert(
+      !queueApiCode.includes('const totalOutstanding = isAdvance ? 0 : invoicePendingSum;'),
+      'Queue API no longer restricts Total Outstanding to active recovery invoice sum'
+    );
+    assert(
+      exportApiCode.includes('const totalOutstanding = balanceMetrics.netOutstanding;'),
+      'Export API uses balanceMetrics.netOutstanding for customer Total Outstanding'
+    );
+    assert(
+      !exportApiCode.includes('const totalOutstanding = isAdvance ? 0 : invoicePendingSum;'),
+      'Export API no longer restricts Total Outstanding to active recovery invoice sum'
+    );
+
+    // Shri Balaji Battery: 2 active tasks (₹2,48,530.67) + unflagged open invoices (₹10,28,781.00) = ₹12,77,311.67
+    const balaji = computeCustomerNetOutstanding(1277311.67, 248530.67);
+    assert(balaji.netOutstanding === 1277311.67, 'Shri Balaji Battery netOutstanding equals ₹12,77,311.67');
+    assert(balaji.isAdvance === false, 'Shri Balaji Battery is not in advance');
+
+    // Bright Power System Technology: 1 active task (₹49,340.80) vs net receivable ₹1,20,137.80
+    const bright = computeCustomerNetOutstanding(120137.8, 49340.8);
+    assert(bright.netOutstanding === 120137.8, 'Bright Power netOutstanding equals ₹1,20,137.80');
+
+    // Ankit Mittal: 1 active task (₹1,97,925) but net advance (-₹57,406) -> Total Outstanding = 0
+    const ankit = computeCustomerNetOutstanding(-57406, 197925);
+    assert(ankit.netOutstanding === 0, 'Ankit Mittal netOutstanding is ₹0 due to net advance');
+    assert(ankit.isAdvance === true && ankit.netPayableBalance === 57406, 'Ankit Mittal advance balance is ₹57,406');
+
+    passed += 9;
+  } catch (e: any) {
+    console.error('Suite 27 failure:', e);
+    failed++;
+  }
+
   console.log('\n===============================================================');
   console.log(`TEST SUMMARY: ${passed} Passed, ${failed} Failed`);
   console.log('===============================================================\n');

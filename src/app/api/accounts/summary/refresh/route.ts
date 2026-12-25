@@ -1,44 +1,33 @@
 import { NextResponse } from 'next/server';
+import { randomUUID } from 'crypto';
 import { prisma } from '@/lib/db';
 import { getSession } from '@/lib/auth';
 import { fetchInvoicesByRange, fetchInvoiceById, fetchInvoicesByCustomerId } from '@/lib/zoho/invoices';
 import { getZohoTokens, getZohoOrgId } from '@/lib/zoho-auth';
+import {
+  type SummaryRangeParam,
+  isExtendedRange,
+  isValidSummaryRange,
+  getBusinessTimezone,
+  getBusinessDateString,
+  getDateRangeForPeriod,
+  getExtendedRangeQuotaStatus,
+  reserveExtendedRangeQuota,
+  completeExtendedRangeQuota,
+  releaseExtendedRangeQuota,
+  EXTENDED_QUOTA_EXHAUSTED_MESSAGE,
+} from '@/lib/accounts/extended-range-quota';
 
 const API_BASE_URL = process.env.ZOHO_API_BASE_URL || 'https://www.zohoapis.in';
 
-type RangeParam = 'today' | 'yesterday' | '3days' | '7days' | '15days';
-
-/** Returns YYYY-MM-DD in IST for a given JS Date */
+/** Returns YYYY-MM-DD in the configured business timezone (default Asia/Kolkata) */
 function getISTDateString(d: Date): string {
-  return d.toLocaleDateString('en-CA', {
-    timeZone: 'Asia/Kolkata',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  });
+  return getBusinessDateString(d, getBusinessTimezone());
 }
 
-/** Returns { startDate, endDate } as YYYY-MM-DD strings in IST */
-function getDateRange(range: RangeParam): { startDate: string; endDate: string } {
-  const now = new Date();
-  const today = getISTDateString(now);
-
-  switch (range) {
-    case 'today':
-      return { startDate: today, endDate: today };
-    case 'yesterday': {
-      const y = getISTDateString(new Date(now.getTime() - 86400_000));
-      return { startDate: y, endDate: y };
-    }
-    case '3days':
-      return { startDate: getISTDateString(new Date(now.getTime() - 2 * 86400_000)), endDate: today };
-    case '7days':
-      return { startDate: getISTDateString(new Date(now.getTime() - 6 * 86400_000)), endDate: today };
-    case '15days':
-      return { startDate: getISTDateString(new Date(now.getTime() - 14 * 86400_000)), endDate: today };
-    default:
-      return { startDate: today, endDate: today };
-  }
+/** Returns { startDate, endDate } as YYYY-MM-DD strings in the configured business timezone */
+function getDateRange(range: SummaryRangeParam): { startDate: string; endDate: string } {
+  return getDateRangeForPeriod(range, new Date(), getBusinessTimezone());
 }
 
 function recalculateSummaryAndDistributions(
@@ -118,20 +107,23 @@ export async function POST(request: Request) {
     }
 
     // Parse options from body
-    let range: RangeParam = 'today';
+    let range: SummaryRangeParam = 'today';
     let invoiceId: string | undefined;
     let customerId: string | undefined;
+    let requestId: string = randomUUID();
     try {
       const body = await request.json();
-      const validRanges: RangeParam[] = ['today', 'yesterday', '3days', '7days', '15days'];
-      if (body?.range && validRanges.includes(body.range)) {
-        range = body.range as RangeParam;
+      if (typeof body?.range === 'string' && isValidSummaryRange(body.range)) {
+        range = body.range;
       }
       if (typeof body?.invoiceId === 'string' && body.invoiceId.trim() !== '') {
         invoiceId = body.invoiceId;
       }
       if (typeof body?.customerId === 'string' && body.customerId.trim() !== '') {
         customerId = body.customerId;
+      }
+      if (typeof body?.requestId === 'string' && body.requestId.trim() !== '') {
+        requestId = body.requestId.trim().slice(0, 128);
       }
     } catch {
       // Use default today range
@@ -169,6 +161,21 @@ export async function POST(request: Request) {
         error: 'Daily API budget of 1000 credits exceeded.',
         dailyCreditsUsed
       }, { status: 429 });
+    }
+
+    // Check extended-range quota exhaustion early for global extended-range requests
+    if (!invoiceId && !customerId && isExtendedRange(range) && session.userId) {
+      const currentQuota = await getExtendedRangeQuotaStatus(String(session.userId));
+      if (currentQuota.remaining <= 0) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: EXTENDED_QUOTA_EXHAUSTED_MESSAGE,
+            extendedQuota: currentQuota,
+          },
+          { status: 429 }
+        );
+      }
     }
 
     // 0. Cooldown checks based on granular targets
@@ -254,6 +261,9 @@ export async function POST(request: Request) {
       where: { name: 'INVOICE_SUMMARY_REFRESH' },
       data: { isLocked: true, lockedAt: new Date(), lockedBy: session.name || 'Admin' },
     });
+
+    let reservedExtendedRequestId: string | null = null;
+    let extendedReservationCompleted = false;
 
     try {
       if (invoiceId) {
@@ -626,6 +636,61 @@ export async function POST(request: Request) {
 
       } else {
         // --- GLOBAL REFRESH ---
+        let reservedQuotaSnapshot: Awaited<ReturnType<typeof getExtendedRangeQuotaStatus>> | null = null;
+        if (isExtendedRange(range)) {
+          const userId = session.userId ? String(session.userId) : '';
+          if (!userId) {
+            return NextResponse.json({ success: false, error: 'Unauthorized' }, { status: 401 });
+          }
+
+          const reservation = await reserveExtendedRangeQuota({
+            userId,
+            range,
+            requestId,
+          });
+
+          if (reservation.status === 'FORBIDDEN') {
+            return NextResponse.json(
+              { success: false, error: 'Unauthorized', extendedQuota: reservation.quota },
+              { status: 403 }
+            );
+          }
+
+          if (reservation.status === 'IN_FLIGHT') {
+            return NextResponse.json(
+              {
+                success: false,
+                error: 'Summary is currently being refreshed. Please try again shortly.',
+                extendedQuota: reservation.quota,
+              },
+              { status: 409 }
+            );
+          }
+
+          if (reservation.status === 'EXHAUSTED') {
+            return NextResponse.json(
+              {
+                success: false,
+                error: EXTENDED_QUOTA_EXHAUSTED_MESSAGE,
+                extendedQuota: reservation.quota,
+              },
+              { status: 429 }
+            );
+          }
+
+          if (reservation.status === 'DEDUPLICATED') {
+            return NextResponse.json({
+              success: true,
+              data: cache,
+              extendedQuota: reservation.quota,
+              deduplicated: true,
+            });
+          }
+
+          reservedExtendedRequestId = requestId;
+          reservedQuotaSnapshot = reservation.quota;
+        }
+
         const { startDate, endDate } = getDateRange(range);
 
         let invoices: any[] = [];
@@ -655,7 +720,10 @@ export async function POST(request: Request) {
           const daysSpan = range === 'today' || range === 'yesterday' ? 1
             : range === '3days' ? 3
             : range === '7days' ? 7
-            : 15;
+            : range === '15days' ? 15
+            : range === '30days' ? 30
+            : range === '60days' ? 60
+            : 90;
 
           const startOffset = range === 'yesterday' ? 1 : 0;
 
@@ -807,9 +875,24 @@ export async function POST(request: Request) {
           },
         });
 
-        return NextResponse.json({ success: true, data: cachedSnapshot });
+        if (reservedExtendedRequestId) {
+          await completeExtendedRangeQuota(reservedExtendedRequestId);
+          extendedReservationCompleted = true;
+          if (session.userId) {
+            reservedQuotaSnapshot = await getExtendedRangeQuotaStatus(String(session.userId));
+          }
+        }
+
+        const extendedQuota =
+          reservedQuotaSnapshot ||
+          (session.userId ? await getExtendedRangeQuotaStatus(String(session.userId)) : null);
+
+        return NextResponse.json({ success: true, data: cachedSnapshot, extendedQuota });
       }
     } finally {
+      if (reservedExtendedRequestId && !extendedReservationCompleted) {
+        await releaseExtendedRangeQuota(reservedExtendedRequestId).catch(() => null);
+      }
       await prisma.syncLock
         .update({
           where: { name: 'INVOICE_SUMMARY_REFRESH' },

@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getSession } from '@/lib/auth';
+import { getExtendedRangeQuotaStatus } from '@/lib/accounts/extended-range-quota';
 
 export async function GET() {
   try {
@@ -14,6 +15,10 @@ export async function GET() {
       return NextResponse.json({ success: false, error: 'Unauthorized' }, { status: 401 });
     }
 
+    const extendedQuota = session.userId
+      ? await getExtendedRangeQuotaStatus(String(session.userId))
+      : null;
+
     const cache = await prisma.invoiceSummaryCache.findUnique({
       where: { id: 'singleton' },
     });
@@ -22,6 +27,7 @@ export async function GET() {
       return NextResponse.json({
         success: true,
         data: null,
+        extendedQuota,
       });
     }
 
@@ -46,6 +52,7 @@ export async function GET() {
         rows: cache.rows,
         isFullSyncLocked,
       },
+      extendedQuota,
     });
   } catch (error: any) {
     console.error('[Accounts Summary GET Error]', error);

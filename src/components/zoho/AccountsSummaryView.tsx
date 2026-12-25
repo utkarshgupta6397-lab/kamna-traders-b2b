@@ -172,7 +172,18 @@ interface SnapshotData {
   rows: InvoiceRow[];
 }
 
-type LookbackPeriod = 'today' | 'yesterday' | '3days' | '7days' | '15days';
+interface ExtendedQuotaState {
+  used: number;
+  limit: number;
+  remaining: number;
+  businessDate: string;
+  businessTimezone: string;
+  exhaustedMessage: string;
+}
+
+type StandardLookbackPeriod = 'today' | 'yesterday' | '3days' | '7days' | '15days';
+type ExtendedLookbackPeriod = '30days' | '60days' | '90days';
+type LookbackPeriod = StandardLookbackPeriod | ExtendedLookbackPeriod;
 type FilterKey = 'all' | 'paid' | 'open' | 'void';
 
 interface CustomerGroup {
@@ -227,24 +238,26 @@ function resolveGst(row: InvoiceRow, enrichment: CustomerEnrichment | undefined)
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-function getISTDate(offsetDays = 0): string {
-  const d = new Date();
-  d.setDate(d.getDate() - offsetDays);
+function getISTDate(offsetDays = 0, timeZone = 'Asia/Kolkata'): string {
+  const d = new Date(Date.now() - offsetDays * 86400_000);
   return new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Kolkata',
+    timeZone,
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
   }).format(d);
 }
 
-function getRequiredStart(period: LookbackPeriod): string {
+function getRequiredStart(period: LookbackPeriod, timeZone = 'Asia/Kolkata'): string {
   switch (period) {
-    case 'today':     return getISTDate(0);
-    case 'yesterday': return getISTDate(1);
-    case '3days':     return getISTDate(2);
-    case '7days':     return getISTDate(6);
-    case '15days':    return getISTDate(14);
+    case 'today':     return getISTDate(0, timeZone);
+    case 'yesterday': return getISTDate(1, timeZone);
+    case '3days':     return getISTDate(2, timeZone);
+    case '7days':     return getISTDate(6, timeZone);
+    case '15days':    return getISTDate(14, timeZone);
+    case '30days':    return getISTDate(29, timeZone);
+    case '60days':    return getISTDate(59, timeZone);
+    case '90days':    return getISTDate(89, timeZone);
   }
 }
 
@@ -706,13 +719,28 @@ function RowActions({ row }: { row: ExtendedRow }) {
   );
 }
 
-export const PERIOD_OPTIONS: { id: LookbackPeriod; label: string }[] = [
+export const PERIOD_OPTIONS: { id: StandardLookbackPeriod; label: string }[] = [
   { id: 'today',     label: 'Today'     },
   { id: 'yesterday', label: 'Yesterday' },
   { id: '3days',     label: '3D'        },
   { id: '7days',     label: '7D'        },
   { id: '15days',    label: '15D'       },
 ];
+
+export const EXTENDED_PERIOD_OPTIONS: { id: ExtendedLookbackPeriod; label: string; description: string }[] = [
+  { id: '30days', label: '30D', description: 'Last 30 days' },
+  { id: '60days', label: '60D', description: 'Last 60 days' },
+  { id: '90days', label: '90D', description: 'Last 90 days' },
+];
+
+export const ALL_PERIOD_OPTIONS: { id: LookbackPeriod; label: string }[] = [
+  ...PERIOD_OPTIONS,
+  ...EXTENDED_PERIOD_OPTIONS,
+];
+
+function isExtendedPeriod(period: LookbackPeriod): period is ExtendedLookbackPeriod {
+  return period === '30days' || period === '60days' || period === '90days';
+}
 
 // ─── Isolated Cooldown / Action Components (Prevent Whole-Page Re-renders) ──────
 
@@ -838,6 +866,9 @@ const RecoverySyncButton = React.memo(function RecoverySyncButton({
   );
 });
 
+const EXHAUSTED_EXTENDED_MESSAGE =
+  'You’ve used both extended date range loads for today. Try again after midnight.';
+
 const AccountsSummaryControls = React.memo(function AccountsSummaryControls({
   lookback,
   setLookback,
@@ -848,6 +879,8 @@ const AccountsSummaryControls = React.memo(function AccountsSummaryControls({
   onRefresh,
   exportToPDF,
   exportToCSV,
+  extendedQuota,
+  canCoverPeriod,
 }: {
   lookback: LookbackPeriod;
   setLookback: (p: LookbackPeriod) => void;
@@ -858,21 +891,59 @@ const AccountsSummaryControls = React.memo(function AccountsSummaryControls({
   onRefresh: (period: LookbackPeriod) => void;
   exportToPDF: () => void;
   exportToCSV: () => void;
+  extendedQuota: ExtendedQuotaState | null;
+  canCoverPeriod: (p: LookbackPeriod) => boolean;
 }) {
   const [downloadOpen, setDownloadOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
   const downloadRef = useRef<HTMLDivElement>(null);
+  const moreRef = useRef<HTMLDivElement>(null);
+  const moreTriggerRef = useRef<HTMLButtonElement>(null);
+  const menuItemRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   useEffect(() => {
     const handleOutsideClick = (e: MouseEvent) => {
       if (downloadRef.current && !downloadRef.current.contains(e.target as Node)) {
         setDownloadOpen(false);
       }
+      if (moreRef.current && !moreRef.current.contains(e.target as Node)) {
+        setMoreOpen(false);
+      }
     };
-    if (downloadOpen) {
+    const handleEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (moreOpen) {
+          setMoreOpen(false);
+          moreTriggerRef.current?.focus();
+        }
+        if (downloadOpen) {
+          setDownloadOpen(false);
+        }
+      }
+    };
+    if (downloadOpen || moreOpen) {
       document.addEventListener('mousedown', handleOutsideClick);
+      document.addEventListener('keydown', handleEscape);
     }
-    return () => document.removeEventListener('mousedown', handleOutsideClick);
-  }, [downloadOpen]);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('keydown', handleEscape);
+    };
+  }, [downloadOpen, moreOpen]);
+
+  useEffect(() => {
+    if (moreOpen) {
+      const activeIdx = EXTENDED_PERIOD_OPTIONS.findIndex((o) => o.id === lookback);
+      const targetIdx = activeIdx >= 0 ? activeIdx : 0;
+      const targetEl = menuItemRefs.current[targetIdx];
+      if (targetEl && !targetEl.disabled) {
+        targetEl.focus();
+      } else {
+        const firstEnabled = menuItemRefs.current.find((el) => el && !el.disabled);
+        firstEnabled?.focus();
+      }
+    }
+  }, [moreOpen, lookback]);
 
   const lastGlobalMs = lastGlobalStr ? new Date(lastGlobalStr).getTime() : 0;
   const initialDiff = Date.now() - lastGlobalMs;
@@ -881,6 +952,39 @@ const AccountsSummaryControls = React.memo(function AccountsSummaryControls({
   const nowMs = useSharedClock(1000, isCooldownActive);
   const diff = lastGlobalMs > 0 ? nowMs - lastGlobalMs : Infinity;
   const cooldownRemaining = Math.max(0, Math.ceil((60000 - diff) / 1000));
+
+  const quotaLimit = extendedQuota?.limit ?? 2;
+  const quotaRemaining = extendedQuota?.remaining ?? quotaLimit;
+  const isQuotaExhausted = quotaRemaining <= 0;
+  const exhaustedText = extendedQuota?.exhaustedMessage || EXHAUSTED_EXTENDED_MESSAGE;
+  const activeExtendedOption = EXTENDED_PERIOD_OPTIONS.find((opt) => opt.id === lookback);
+  const isRefreshBlockedByQuota = isExtendedPeriod(lookback) && isQuotaExhausted;
+
+  const handleMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const enabledIndices = EXTENDED_PERIOD_OPTIONS.map((_, idx) => idx).filter((idx) => {
+      const el = menuItemRefs.current[idx];
+      return el && !el.disabled;
+    });
+    if (enabledIndices.length === 0) return;
+    const currentIdx = menuItemRefs.current.findIndex((el) => el === document.activeElement);
+    const currentPos = enabledIndices.indexOf(currentIdx);
+
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      const nextIdx = enabledIndices[(currentPos + 1) % enabledIndices.length];
+      menuItemRefs.current[nextIdx]?.focus();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      const prevIdx = enabledIndices[(currentPos - 1 + enabledIndices.length) % enabledIndices.length];
+      menuItemRefs.current[prevIdx]?.focus();
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      menuItemRefs.current[enabledIndices[0]]?.focus();
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      menuItemRefs.current[enabledIndices[enabledIndices.length - 1]]?.focus();
+    }
+  };
 
   return (
     <>
@@ -897,6 +1001,117 @@ const AccountsSummaryControls = React.memo(function AccountsSummaryControls({
               {p.label}
           </button>
         ))}
+        {activeExtendedOption && (
+          <button
+            key={activeExtendedOption.id}
+            type="button"
+            onClick={() => setMoreOpen((v) => !v)}
+            disabled={isAnyRefreshing}
+            title={`Active extended range: ${activeExtendedOption.label}`}
+            className="last:border-r-0 disabled:opacity-50"
+            style={{
+              background: '#0F172A',
+              color: '#fff',
+              padding: '6px 14px',
+              fontSize: '11px',
+              fontWeight: 600,
+              cursor: 'pointer',
+              transition: 'all 0.15s',
+            }}
+          >
+            {activeExtendedOption.label}
+          </button>
+        )}
+      </div>
+
+      {/* More date ranges (30D / 60D / 90D) */}
+      <div className="relative" ref={moreRef}>
+        <button
+          ref={moreTriggerRef}
+          type="button"
+          onClick={() => setMoreOpen((v) => !v)}
+          aria-label="More date ranges"
+          aria-haspopup="menu"
+          aria-expanded={moreOpen}
+          title="More date ranges"
+          className="flex items-center justify-center rounded-lg text-[11px] font-semibold transition-colors border hover:bg-slate-50"
+          style={{
+            borderColor: '#E2E8F0',
+            background: isExtendedPeriod(lookback) ? '#F1F5F9' : '#fff',
+            color: '#475569',
+            padding: '7px 10px',
+            cursor: 'pointer',
+          }}
+        >
+          <MoreHorizontal size={14} />
+        </button>
+
+        {moreOpen && (
+          <div
+            role="menu"
+            aria-label="Extended date ranges"
+            onKeyDown={handleMenuKeyDown}
+            className="absolute right-0 top-9 z-50 w-64 bg-white border border-slate-200 rounded-xl shadow-lg py-1.5 text-[11px]"
+          >
+            <div className="px-3 py-1.5 border-b border-slate-100 flex items-center justify-between">
+              <span className="font-semibold text-slate-700">Extended date ranges</span>
+              <span
+                className="text-[10px] font-semibold tabular-nums px-1.5 py-0.5 rounded-full"
+                style={{
+                  background: isQuotaExhausted ? '#FEF2F2' : '#F1F5F9',
+                  color: isQuotaExhausted ? '#DC2626' : '#475569',
+                }}
+              >
+                {quotaRemaining} of {quotaLimit} left today
+              </span>
+            </div>
+
+            <div className="py-1">
+              {EXTENDED_PERIOD_OPTIONS.map((opt, idx) => {
+                const isSelected = lookback === opt.id;
+                const coveredByCache = canCoverPeriod(opt.id);
+                const disabled =
+                  isAnyRefreshing ||
+                  cooldownRemaining > 0 ||
+                  (isQuotaExhausted && !coveredByCache && !isSelected);
+
+                return (
+                  <button
+                    key={opt.id}
+                    ref={(el) => {
+                      menuItemRefs.current[idx] = el;
+                    }}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={isSelected}
+                    disabled={disabled}
+                    onClick={() => {
+                      setMoreOpen(false);
+                      setLookback(opt.id);
+                    }}
+                    className="flex w-full items-center justify-between px-3 py-2 text-left transition-colors hover:bg-slate-50 focus:bg-slate-50 focus:outline-none disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                    style={{
+                      background: isSelected ? '#F8FAFC' : undefined,
+                      color: isSelected ? '#0F172A' : '#334155',
+                    }}
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className="font-semibold w-8">{opt.label}</span>
+                      <span className="text-slate-400 font-normal">{opt.description}</span>
+                    </div>
+                    {isSelected && <Check size={13} className="text-slate-900 shrink-0" />}
+                  </button>
+                );
+              })}
+            </div>
+
+            {isQuotaExhausted && (
+              <div className="px-3 py-2 border-t border-slate-100 bg-red-50/70 text-[10px] leading-snug font-medium text-red-700 rounded-b-xl">
+                {exhaustedText}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Download Dropdown */}
@@ -923,7 +1138,8 @@ const AccountsSummaryControls = React.memo(function AccountsSummaryControls({
 
       <button 
         onClick={() => onRefresh(lookback)} 
-        disabled={isAnyRefreshing || cooldownRemaining > 0}
+        disabled={isAnyRefreshing || cooldownRemaining > 0 || isRefreshBlockedByQuota}
+        title={isRefreshBlockedByQuota ? exhaustedText : undefined}
         className="flex items-center gap-2 rounded-lg text-[11px] font-semibold transition-colors disabled:opacity-50"
         style={{ background: '#475569', color: '#fff', padding: '7px 14px', cursor: 'pointer' }}
       >
@@ -1045,6 +1261,9 @@ export default function AccountsSummaryView() {
   
   // View states
   const [lookback, setLookback] = useState<LookbackPeriod>('today');
+  const [extendedQuota, setExtendedQuota] = useState<ExtendedQuotaState | null>(null);
+  const lastValidLookbackRef = useRef<LookbackPeriod>('today');
+  const activeLoadRequestIdsRef = useRef<Partial<Record<LookbackPeriod, string>>>({});
   const [statusFilter, setStatusFilter] = useState<FilterKey>('open'); // Default to Open
   const [viewMode, setViewMode] = useState<'invoice' | 'customer'>('invoice'); // Toggle between invoice/customer view
   const [searchTerm, setSearchTerm] = useState('');
@@ -1492,20 +1711,25 @@ export default function AccountsSummaryView() {
   }, [tasks, data]);
 
   // ─── Smart cache check ──────────────────────────────────────────────────────
+  const businessTimezone = extendedQuota?.businessTimezone || 'Asia/Kolkata';
+
   const cacheCovers = useCallback(
     (period: LookbackPeriod, snapshot: SnapshotData | null): boolean => {
       if (!snapshot?.summary?.fetchedStartDate) return false;
-      const required = getRequiredStart(period);
-      const today = getISTDate(0);
+      const required = getRequiredStart(period, businessTimezone);
+      const today = getISTDate(0, businessTimezone);
       return snapshot.summary.fetchedStartDate <= required && snapshot.summary.fetchedEndDate >= today;
     },
-    []
+    [businessTimezone]
   );
 
   // ─── API: snapshot ──────────────────────────────────────────────────────────
   const loadCache = useCallback(async (): Promise<SnapshotData | null> => {
     const res = await fetch('/api/accounts/summary');
     const result = await res.json();
+    if (result.extendedQuota) {
+      setExtendedQuota(result.extendedQuota as ExtendedQuotaState);
+    }
     return result.success && result.data ? (result.data as SnapshotData) : null;
   }, []);
 
@@ -1517,31 +1741,54 @@ export default function AccountsSummaryView() {
       toast.error(`Refresh available in ${cooldownRemaining}s`);
       return;
     }
+
+    const requestId =
+      activeLoadRequestIdsRef.current[period] ||
+      (typeof crypto !== 'undefined' && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `${period}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    activeLoadRequestIdsRef.current[period] = requestId;
+
     setRefreshing(true);
     try {
       const res = await fetch('/api/accounts/summary/refresh', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ range: period }),
+        body: JSON.stringify({ range: period, requestId }),
       });
       const result = await res.json();
+      if (result.extendedQuota) {
+        setExtendedQuota(result.extendedQuota as ExtendedQuotaState);
+      }
       if (res.status === 429) {
         if (!silent) toast.error(result.error || 'Refresh budget or rate limit exceeded.');
+        if (!cacheCovers(period, data)) {
+          setLookback(lastValidLookbackRef.current);
+        }
         return;
       }
-      if (res.status === 409) { toast.error(result.error || 'Refresh already in progress.'); return; }
+      if (res.status === 409) {
+        toast.error(result.error || 'Refresh already in progress.');
+        return;
+      }
       if (result.success && result.data) {
+        delete activeLoadRequestIdsRef.current[period];
+        lastValidLookbackRef.current = period;
         setData(result.data as SnapshotData);
         if (!silent) toast.success('Dashboard refreshed!', { duration: 2000 });
       } else {
+        delete activeLoadRequestIdsRef.current[period];
         toast.error(result.error || 'Refresh failed.');
+        if (!cacheCovers(period, data)) {
+          setLookback(lastValidLookbackRef.current);
+        }
       }
     } catch {
       toast.error('Network error. Please retry.');
     } finally {
       setRefreshing(false);
     }
-  }, [data]);
+  }, [data, cacheCovers]);
 
   const handleInvoiceRefresh = async (invoiceId: string) => {
     const row = data?.rows.find((r) => r.invoiceId === invoiceId);
@@ -1761,7 +2008,7 @@ export default function AccountsSummaryView() {
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(8);
       doc.setTextColor(190, 200, 210);
-      const activeRangeLabel = PERIOD_OPTIONS.find(p => p.id === lookback)?.label || lookback.toUpperCase();
+      const activeRangeLabel = ALL_PERIOD_OPTIONS.find(p => p.id === lookback)?.label || lookback.toUpperCase();
       const activeFiltersLabel = `Status: ${statusFilter.toUpperCase()}${searchTerm ? ` | Search: "${searchTerm}"` : ''}`;
       doc.text(`Range: ${activeRangeLabel}  |  ${activeFiltersLabel}`, pageWidth - 12, 18, { align: 'right' });
 
@@ -2062,6 +2309,8 @@ export default function AccountsSummaryView() {
     if (!cacheCovers(lookback, data)) {
       setAutoFetching(true);
       fetchForRange(lookback, false).finally(() => setAutoFetching(false));
+    } else {
+      lastValidLookbackRef.current = lookback;
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lookback]);
@@ -2069,9 +2318,9 @@ export default function AccountsSummaryView() {
   // ─── Derived rows ───────────────────────────────────────────────────────────
   const lookbackRows: ExtendedRow[] = useMemo(() => {
     if (!data?.rows) return [];
-    const today = getISTDate(0);
-    const startStr = getRequiredStart(lookback);
-    const endStr = lookback === 'yesterday' ? getISTDate(1) : today;
+    const today = getISTDate(0, businessTimezone);
+    const startStr = getRequiredStart(lookback, businessTimezone);
+    const endStr = lookback === 'yesterday' ? getISTDate(1, businessTimezone) : today;
     return data.rows
       .filter((r) => r.invoiceDate >= startStr && r.invoiceDate <= endStr)
       .map((r) => {
@@ -2401,6 +2650,8 @@ export default function AccountsSummaryView() {
             onRefresh={(period) => fetchForRange(period, false)}
             exportToPDF={exportToPDF}
             exportToCSV={exportToCSV}
+            extendedQuota={extendedQuota}
+            canCoverPeriod={(p) => cacheCovers(p, data)}
           />
         </div>
       </div>
